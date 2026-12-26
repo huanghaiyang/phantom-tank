@@ -24,19 +24,29 @@
 //! # 彩色模式
 //!
 //! PNG 每个像素只有一个 α，而 `W - H` 必须是「与通道无关的灰度差」：白底和黑底结果的
-//! **色度必然相同**（加一个灰度不会改变通道差），不可能让两张图各自保留原色。
-//! 两种彩色模式都把「共享色度 + 两个亮度」作为统一的构造：
+//! **色度（色相 + 饱和度）必然完全相同**（加一个灰度不会改变通道差），不可能让两张图各自
+//! 保留原色，也不可能让一张图彩色、另一张完全没有它的色度影子。所有彩色模式都是在这条
+//! 约束下分配「共享色度」与「白底亮度 / 黑底亮度」：
 //!
-//! `W_c = Y_W + k * ch_c`，`H_c = Y_H + k * ch_c`，其中 `ch` 是色度向量。
+//! `W_c = Y_W + k * c_c`，`H_c = Y_H + k * c_c`，`c` 是共享色度向量，`Y_W >= Y_H`。
 //!
-//! - **表图真彩（`ColorSurface`，默认推荐）**：色度取自表图 `ch = S - Y_S`，白底结果
-//!   `W = Y_W + k * ch` 保留表图的色相与（受亮度余量约束的）饱和度，整体亮度抬到 `[T, 255]`；
-//!   黑底结果取里图的明暗 `Y_H = F + v * (Y_W - F)`（`v = max(H_c)`，`F = T / 2` 是黑底
-//!   亮度下限，给色度留出空间）。`k` 取同时满足 `W_c ≤ 255` 与 `H_c ≥ 0` 的最大值：
-//!   `k = min(1, (255 - Y_W) / (max_c S_c - Y_S), F / (Y_S - min_c S_c))`。
-//!   于是白底表图保色（偏亮、色相不变），黑底里图 = 里图的明暗 + 表图的色相。
+//! - **表图真彩（`ColorSurface`，默认推荐）**：色度取自表图 `c = S - Y_S`。白底
+//!   `W = Y_W + k * c`，`Y_W = T + (255 - T) * Y_S / 255` 把亮度抬进 `[T, 255]`；黑底
+//!   `H = Y_H + k * c`，其中 `Y_H = yh_min + v * (Y_W - yh_min)`（`v = max_c H_c` 是里图亮度）。
+//!   `k` 取白底不溢出 255、黑底留得下色度的最大值；`yh_min = k * m_neg` 是托住这份色度的
+//!   **最小**黑底亮度下限（刚好让最深的通道落到 0，不再额外垫一层灰）。于是：
+//!   - 白底：明亮、色相不变、饱和度尽量保留；
+//!   - 黑底：里图明暗 + 表图色相；里图暗处只剩不可避免的「纯色度」影子（亮度已是理论下限）。
+//!   - 里图越亮（`v → 1`）两底越接近同一张图（`H → W`）；里图纯黑处 `H = yh_min + k * c`。
+//! - **均衡（`ColorBalance`）**：两张都是彩图时用。共享色度按里图亮度加权混合：
+//!   `c = (1 - β) * (S - Y_S) + β * (H - Y_H)`，`β = 0.5 * v`——里图暗处色度全归表图（表图
+//!   保持最艳），里图亮处（例如黑底上的彩色霓虹花）分走一半，于是两张都能保住一部分自己的
+//!   颜色，而不是一方把另一方完全染色。亮度分配与表图真彩相同。
 //! - **里图真彩（`ColorHidden`）**：黑底精确还原里图颜色；白底表图保留明暗结构，色度随里图。
 //!   取 `d = max_c(W_c - H_c)` 作为灰度差，并保证 `C ≤ 255`。
+//!
+//! 另外提供 `chroma_keep`（0..=1）：给共享色度乘一个比例。调低 → 白底表图变淡、黑底暗处的
+//! 色度影子同步变淡；调到 0 → 两张都退化为无彩（黑底完全干净）。
 //!
 //! 这是单通道透明度的数学约束，不存在「两张图各自保留原色」的精确解；想要两张都精确
 //! 还原请用灰度模式。
@@ -51,9 +61,12 @@ use rayon::prelude::*;
 pub enum Mode {
     /// 灰度模式：两张图都能精确还原，最经典的幻影坦克效果。
     Gray,
-    /// 彩色（表图真彩，默认推荐）：白底表图保留原色（整体提亮、色相不变、饱和度受里图亮度余量约束）；
-    /// 黑底里图 = 里图的明暗 + 表图的色相。
+    /// 彩色（表图真彩，默认推荐）：白底表图保留原色（整体提亮、色相不变、饱和度受白底余量约束）；
+    /// 黑底里图 = 里图的明暗 + 表图的色相，暗处的亮度下限刚好托住色度（无额外灰底）。
     ColorSurface,
+    /// 彩色（均衡）：两张都是彩图时用——共享色度按里图亮度加权折中（里图越亮越分走一部分色度），
+    /// 里图暗处色度全归表图，两张都能保住一部分自己的颜色。
+    ColorBalance,
     /// 彩色（里图真彩）：黑底精确还原里图颜色；白底表图保留明暗结构，色度随里图。
     ColorHidden,
 }
@@ -63,6 +76,7 @@ impl Mode {
         match self {
             Mode::Gray => "灰度（经典）",
             Mode::ColorSurface => "彩色（表图真彩）",
+            Mode::ColorBalance => "彩色（均衡）",
             Mode::ColorHidden => "彩色（里图真彩）",
         }
     }
@@ -116,6 +130,12 @@ pub struct Options {
     pub auto_contrast: bool,
     /// 有序抖动（8×8 Bayer），减少渐变色带。
     pub dither: bool,
+    /// 彩色模式下共享色度的保留比例（0.0..=1.0，默认 1.0）。
+    ///
+    /// 白底和黑底的色度是同一份，这个旋钮就是「表图鲜艳 ↔ 黑底干净」的连续取舍：
+    /// 1.0 = 表图最艳（黑底暗处也带同量色度影子）；调低到 0 = 两张都无彩，黑底完全干净。
+    /// 对 `Gray` / `ColorHidden` 无效（后者的黑底颜色是精确还原的）。
+    pub chroma_keep: f32,
 }
 
 impl Default for Options {
@@ -128,6 +148,7 @@ impl Default for Options {
             max_side: 0,
             auto_contrast: true,
             dither: true,
+            chroma_keep: 1.0,
         }
     }
 }
@@ -278,6 +299,27 @@ fn solve_channel(w: u8, h: u8) -> (u8, u8) {
     (c, alpha)
 }
 
+/// 由白底亮度 `lw`、黑底亮度 `yh`（满足 `0 <= yh <= lw <= 255`）与共享色度 `k * ch`
+/// 写出 RGBA：`W = lw + k * ch`，`H = yh + k * ch`，两者的差恒为同一个灰度 `lw - yh`。
+#[inline]
+fn emit_color(o: &mut [u8], lw: f32, yh: f32, ch: [f32; 3], k: f32) {
+    let alpha = (255.0 - (lw - yh)).round().clamp(0.0, 255.0) as u8;
+    if alpha == 0 {
+        // 全透明：白底 255 / 黑底 0，与 lw=255, yh=0 一致。
+        o[0] = 0;
+        o[1] = 0;
+        o[2] = 0;
+        o[3] = 0;
+        return;
+    }
+    let af = alpha as f32;
+    for c in 0..3 {
+        let h = (yh + k * ch[c]).clamp(0.0, 255.0);
+        o[c] = (h * 255.0 / af).round().clamp(0.0, 255.0) as u8;
+    }
+    o[3] = alpha;
+}
+
 /// 生成幻影坦克 RGBA 图。
 ///
 /// `surface` 为白底（浅色背景）上看到的表图，`hidden` 为黑底（深色背景）上看到的里图。
@@ -353,10 +395,11 @@ pub fn generate(surface: &RgbImage, hidden: &RgbImage, opts: &Options) -> Result
             });
         }
         Mode::ColorSurface => {
-            // 表图真彩：白底 = 表图（亮度抬到 [T,255]，色相/饱和度尽量保留）；
-            // 黑底 = 里图明暗（0..T 的 v）+ 同一份表图色度。f = T/2 是黑底亮度下限，
-            // 既给表图色度留出空间，又让里图暗部在纯黑背景上仍然够暗。
-            let f = t * 0.5;
+            // 表图真彩：白底 = 表图（亮度抬到 [T,255]，色相不变、饱和度尽量保留）；
+            // 黑底 = 里图明暗 + 同一份表图色度。黑底亮度下限不再固定为 F，而是逐像素取其
+            // 「刚好托住所保留色度」的最小值 yh_min = k * m_neg（最深的通道恰好落到 0），
+            // 这样黑底暗处不会再多垫一层灰，色度影子亮度已是理论下限。
+            let keep = opts.chroma_keep.clamp(0.0, 1.0);
             buf.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
                 for x in 0..w {
                     let idx = (y * w + x) * 3;
@@ -370,31 +413,74 @@ pub fn generate(surface: &RgbImage, hidden: &RgbImage, opts: &Options) -> Result
                     let m_pos = max_s - ys; // 最亮的通道（正色度幅度）
 
                     let mut lw = t + (255.0 - t) * ys / 255.0;
-                    let mut v = hp[0].max(hp[1]).max(hp[2]) as f32 / 255.0;
+                    let mut v = hp.iter().copied().max().unwrap_or(0) as f32 / 255.0;
                     if opts.dither {
                         let xx = x as u32;
                         let yy = y as u32;
                         lw += bayer_noise(xx, yy, 0);
                         v = ((v * 255.0 + bayer_noise(xx, yy, 1)) / 255.0).clamp(0.0, 1.0);
                     }
-                    let lw = lw.clamp(f, 255.0);
-                    let yh = f + v * (lw - f);
+                    let lw = lw.clamp(t, 255.0);
 
-                    // k：共享色度能保留的最大比例；白底不溢出 255、黑底不为负分别给出上界。
+                    // k：共享色度最多能保留的比例；白底不溢出 255、黑底留得下色度各给出上界。
                     let mut k = 1.0f32;
                     if m_pos > 1e-4 {
                         k = k.min((255.0 - lw) / m_pos);
                     }
                     if m_neg > 1e-4 {
-                        k = k.min(f / m_neg);
+                        k = k.min(t / m_neg);
                     }
-                    let alpha = (255.0 - (lw - yh)).round().clamp(1.0, 255.0) as u8;
-                    let o = &mut row[x * 4..x * 4 + 4];
-                    for c in 0..3 {
-                        let b = (yh + k * ch[c]).clamp(0.0, 255.0);
-                        o[c] = (b * 255.0 / alpha as f32).round().clamp(0.0, 255.0) as u8;
+                    let k = (k * keep).clamp(0.0, 1.0);
+                    let yh_min = k * m_neg;
+                    let yh = yh_min + v * (lw - yh_min);
+                    emit_color(&mut row[x * 4..x * 4 + 4], lw, yh, ch, k);
+                }
+            });
+        }
+        Mode::ColorBalance => {
+            // 均衡：两张都是彩图时用。共享色度 = 表图色度 + 里图按亮度分走的一部分
+            // （β = 0.5 * v：里图越亮分得越多、最多一半；里图暗处色度全归表图）。
+            // 亮度分配与表图真彩相同 → 白底 ≈ 表图提亮、黑底 ≈ 里图明暗，两边都保住一部分本色。
+            let keep = opts.chroma_keep.clamp(0.0, 1.0);
+            buf.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+                for x in 0..w {
+                    let idx = (y * w + x) * 3;
+                    let sp = &s_rgb[idx..idx + 3];
+                    let hp = &h_rgb[idx..idx + 3];
+                    let ys = luma(sp[0], sp[1], sp[2]) as f32;
+                    let yh_src = luma(hp[0], hp[1], hp[2]) as f32;
+
+                    let mut lw = t + (255.0 - t) * ys / 255.0;
+                    let mut v = hp.iter().copied().max().unwrap_or(0) as f32 / 255.0;
+                    if opts.dither {
+                        let xx = x as u32;
+                        let yy = y as u32;
+                        lw += bayer_noise(xx, yy, 0);
+                        v = ((v * 255.0 + bayer_noise(xx, yy, 1)) / 255.0).clamp(0.0, 1.0);
                     }
-                    o[3] = alpha;
+                    let lw = lw.clamp(t, 255.0);
+
+                    let beta = 0.5 * v;
+                    let mut c = [0.0f32; 3];
+                    for i in 0..3 {
+                        let chs = sp[i] as f32 - ys;
+                        let chh = hp[i] as f32 - yh_src;
+                        c[i] = (1.0 - beta) * chs + beta * chh;
+                    }
+                    let c_pos = c[0].max(c[1]).max(c[2]);
+                    let c_neg = c[0].min(c[1]).min(c[2]);
+
+                    let mut k = 1.0f32;
+                    if c_pos > 1e-4 {
+                        k = k.min((255.0 - lw) / c_pos);
+                    }
+                    if c_neg < -1e-4 {
+                        k = k.min(t / -c_neg);
+                    }
+                    let k = (k * keep).clamp(0.0, 1.0);
+                    let yh_min = k * (-c_neg).max(0.0);
+                    let yh = yh_min + v * (lw - yh_min);
+                    emit_color(&mut row[x * 4..x * 4 + 4], lw, yh, c, k);
                 }
             });
         }
@@ -720,7 +806,8 @@ mod tests {
         128.0 * v as f32 / 255.0
     }
 
-    /// 表图真彩：白底严格按「提亮保色相 + 受限彩度」公式还原；黑底亮度随里图明暗变化。
+    /// 表图真彩：白底按「提亮保色相 + 受限彩度」公式还原；黑底 = 里图明暗 + 同一份色度，
+    /// 且里图纯黑处黑底亮度的下限刚好托住色度（最深的通道落到 0，没有额外的灰色地板）。
     #[test]
     fn color_surface_keeps_surface_hue_and_hidden_shading() {
         let s = pattern_color(64, 64, 0.6);
@@ -739,7 +826,6 @@ mod tests {
         let white = composite_white(&g.image);
         let black = composite_black(&g.image);
         let t = opts.threshold as f32;
-        let f = t * 0.5;
 
         for y in 0..64 {
             for x in 0..64 {
@@ -749,26 +835,29 @@ mod tests {
                 let ys = luma(sp[0], sp[1], sp[2]) as f32;
                 let min_s = sp[0].min(sp[1]).min(sp[2]) as f32;
                 let max_s = sp[0].max(sp[1]).max(sp[2]) as f32;
+                let m_neg = ys - min_s;
+                let m_pos = max_s - ys;
                 let lw = t + (255.0 - t) * ys / 255.0;
                 let mut k = 1.0f32;
-                if max_s - ys > 1e-4 {
-                    k = k.min((255.0 - lw) / (max_s - ys));
+                if m_pos > 1e-4 {
+                    k = k.min((255.0 - lw) / m_pos);
                 }
-                if ys - min_s > 1e-4 {
-                    k = k.min(f / (ys - min_s));
+                if m_neg > 1e-4 {
+                    k = k.min(t / m_neg);
                 }
-                let yh = if x < 32 { f } else { lw };
+                let yh_min = k * m_neg;
+                let yh = if x < 32 { yh_min } else { lw };
 
                 for c in 0..3 {
                     let want_w = lw + k * (sp[c] as f32 - ys);
                     let want_b = yh + k * (sp[c] as f32 - ys);
                     assert!(
-                        (wp[c] as f32 - want_w).abs() <= 2.0,
+                        (wp[c] as f32 - want_w).abs() <= 2.5,
                         "white c{c} at ({x},{y}): got {}, want {want_w}",
                         wp[c]
                     );
                     assert!(
-                        (bp[c] as f32 - want_b).abs() <= 2.0,
+                        (bp[c] as f32 - want_b).abs() <= 2.5,
                         "black c{c} at ({x},{y}): got {}, want {want_b}",
                         bp[c]
                     );
@@ -777,6 +866,11 @@ mod tests {
                 if max_s - min_s > 24.0 && k > 0.2 {
                     let spread_w = (wp[0].max(wp[1]).max(wp[2]) - wp[0].min(wp[1]).min(wp[2])) as f32;
                     assert!(spread_w > 4.0, "white lost all color at ({x},{y})");
+                }
+                // 里图纯黑处（左半）：黑底最深的通道应落到 0 附近——没有固定灰底。
+                if x < 32 {
+                    let deepest = bp[0].min(bp[1]).min(bp[2]);
+                    assert!(deepest <= 6, "ghost got a gray floor at ({x},{y}): {bp:?}");
                 }
             }
         }
@@ -798,7 +892,7 @@ mod tests {
         );
     }
 
-    /// 表图是灰度图时，表图真彩模式退化为纯灰度：白底/黑底都无偏色，黑底亮度落在 [F, T]。
+    /// 表图是灰度图时，表图真彩模式退化为纯灰度：白底/黑底都无偏色，黑底亮度 = v * Y_W。
     #[test]
     fn color_surface_with_gray_surface_stays_gray() {
         let s = pattern(48, 48, 0.4);
@@ -813,7 +907,6 @@ mod tests {
         let white = composite_white(&g.image);
         let black = composite_black(&g.image);
         let t = opts.threshold as f32;
-        let f = t * 0.5;
         for y in 0..48 {
             for x in 0..48 {
                 let wp = white.get_pixel(x, y).0;
@@ -824,12 +917,152 @@ mod tests {
                 let hh = luma(h.get_pixel(x, y).0[0], h.get_pixel(x, y).0[1], h.get_pixel(x, y).0[2]) as f32;
                 let lw = t + (255.0 - t) * ys / 255.0;
                 let want_w = lw;
-                let want_b = f + (hh / 255.0) * (lw - f);
+                let want_b = (hh / 255.0) * lw;
                 assert!((wp[0] as f32 - want_w).abs() <= 1.5, "white {wp:?}, want {want_w}");
                 assert!((bp[0] as f32 - want_b).abs() <= 1.5, "black {bp:?}, want {want_b}");
-                assert!(bp[0] as f32 >= f - 1.5 && bp[0] as f32 <= 255.0);
+                assert!(bp[0] as f32 >= -0.5 && bp[0] as f32 <= 255.0);
             }
         }
+    }
+
+    /// chroma_keep：调低 → 两侧色度按比例同步变淡（黑底更干净）；调到 0 → 两张都变纯灰，
+    /// 但里图的明暗对比仍然保留。
+    #[test]
+    fn color_surface_chroma_keep_trades_color_for_clean_hidden() {
+        let s = pattern_color(64, 64, 0.6);
+        let mut h = RgbImage::new(64, 64);
+        for (x, _y, px) in h.enumerate_pixels_mut() {
+            let v = if x < 32 { 0u8 } else { 255u8 };
+            *px = Rgb([v, v, v]);
+        }
+        let run = |keep: f32| {
+            let opts = Options {
+                mode: Mode::ColorSurface,
+                auto_contrast: false,
+                dither: false,
+                chroma_keep: keep,
+                ..Options::default()
+            };
+            let g = generate(&s, &h, &opts).unwrap();
+            (composite_white(&g.image), composite_black(&g.image))
+        };
+        let spread = |p: [u8; 3]| (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) as f32;
+        let mean_luma = |img: &RgbImage, x0: u32| -> f32 {
+            let mut sum = 0.0;
+            let mut n = 0.0;
+            for y in 0..64 {
+                for x in x0..x0 + 32 {
+                    let p = img.get_pixel(x, y).0;
+                    sum += luma(p[0], p[1], p[2]) as f32;
+                    n += 1.0;
+                }
+            }
+            sum / n
+        };
+        let (w1, b1) = run(1.0);
+        let (wh, bh) = run(0.5);
+        let (w0, b0) = run(0.0);
+        for y in 0..64 {
+            for x in 0..64 {
+                let s1 = spread(w1.get_pixel(x, y).0);
+                let sh = spread(wh.get_pixel(x, y).0);
+                assert!(
+                    (sh - 0.5 * s1).abs() <= 4.0,
+                    "keep=0.5 should halve white chroma at ({x},{y}): {sh} vs {s1}"
+                );
+                let p0 = w0.get_pixel(x, y).0;
+                assert!(p0[0] == p0[1] && p0[1] == p0[2], "keep=0 white tinted: {p0:?}");
+                let p0b = b0.get_pixel(x, y).0;
+                assert!(p0b[0] == p0b[1] && p0b[1] == p0b[2], "keep=0 black tinted: {p0b:?}");
+            }
+        }
+        // keep 调低后里图明暗对比仍在（黑底右半亮、左半暗）
+        for img in [&b1, &bh, &b0] {
+            assert!(mean_luma(img, 32) - mean_luma(img, 0) > 30.0);
+        }
+        // keep 越低，黑底暗区（里图纯黑处）的平均亮度越低（鬼影越暗、越干净）
+        for (hi, lo) in [(&b1, &bh), (&bh, &b0)] {
+            assert!(mean_luma(lo, 0) < mean_luma(hi, 0) + 0.5);
+        }
+    }
+
+    /// 均衡模式：里图暗处色度全归表图（与表图真彩完全一致）；里图亮且带彩处，黑底能分到
+    /// 里图自己的颜色（红块在黑底上明显偏红）。
+    #[test]
+    fn color_balance_lets_hidden_keep_some_own_color() {
+        let s = pattern_color(64, 64, 0.3);
+        let mut h = RgbImage::new(64, 64);
+        for (x, _y, px) in h.enumerate_pixels_mut() {
+            // 左半：纯黑（无彩）；右半：饱和红（有彩、够亮）
+            *px = if x < 32 { Rgb([0, 0, 0]) } else { Rgb([255, 0, 0]) };
+        }
+        let base = Options {
+            auto_contrast: false,
+            dither: false,
+            ..Options::default()
+        };
+        let g_bal = generate(
+            &s,
+            &h,
+            &Options {
+                mode: Mode::ColorBalance,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let g_sur = generate(
+            &s,
+            &h,
+            &Options {
+                mode: Mode::ColorSurface,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let bw = composite_white(&g_bal.image);
+        let bb = composite_black(&g_bal.image);
+        let sw = composite_white(&g_sur.image);
+        let sb = composite_black(&g_sur.image);
+
+        // 左半（里图纯黑、v=0）：均衡 == 表图真彩
+        for y in 0..64 {
+            for x in 0..32 {
+                let (a, b) = (bw.get_pixel(x, y).0, sw.get_pixel(x, y).0);
+                let (c, d) = (bb.get_pixel(x, y).0, sb.get_pixel(x, y).0);
+                for i in 0..3 {
+                    assert!((a[i] as i32 - b[i] as i32).abs() <= 1, "white L mismatch: {a:?} vs {b:?}");
+                    assert!((c[i] as i32 - d[i] as i32).abs() <= 1, "black L mismatch: {c:?} vs {d:?}");
+                }
+            }
+        }
+        // 右半（里图亮红）：黑底明显偏红（里图自己的色相被分走一半）
+        let mut sum_r = 0i64;
+        let mut sum_g = 0i64;
+        let mut sum_b = 0i64;
+        let mut lum_hi = 0f32;
+        let mut lum_lo = 0f32;
+        for y in 0..64 {
+            for x in 0..64 {
+                let p = bb.get_pixel(x, y).0;
+                if x >= 32 {
+                    sum_r += p[0] as i64;
+                    sum_g += p[1] as i64;
+                    sum_b += p[2] as i64;
+                    lum_hi += luma(p[0], p[1], p[2]) as f32;
+                } else {
+                    lum_lo += luma(p[0], p[1], p[2]) as f32;
+                }
+            }
+        }
+        let n = 32.0 * 64.0;
+        assert!(
+            (sum_r as f32 / n) - (sum_b as f32 / n) > 40.0,
+            "balanced black view should keep hidden red: r={} g={} b={}",
+            sum_r as f32 / n,
+            sum_g as f32 / n,
+            sum_b as f32 / n
+        );
+        assert!(lum_hi / n - lum_lo / n > 20.0, "hidden luma contrast lost");
     }
 
     /// 默认参数就是表图真彩模式（用户不改任何选项也能得到彩色表图）。

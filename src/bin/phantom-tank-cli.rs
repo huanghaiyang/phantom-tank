@@ -32,6 +32,9 @@ enum ModeArg {
     /// 彩色（表图真彩，默认）：白底表图保留原色（整体提亮、色相不变）；黑底里图 = 里图明暗 + 表图色相
     #[value(alias = "surface", alias = "color")]
     ColorSurface,
+    /// 彩色（均衡）：两张都是彩图时用——里图越亮越分走一部分色度，两张各保一部分自己的颜色
+    #[value(alias = "balance")]
+    ColorBalance,
     /// 彩色（里图真彩）：黑底精确还原里图颜色；白底表图保留明暗结构，色度随里图
     #[value(alias = "hidden")]
     ColorHidden,
@@ -70,6 +73,9 @@ struct GenerateArgs {
     /// 分离阈值 0-255：越小表图越清晰，越大里图越清晰
     #[arg(long, default_value_t = 128)]
     threshold: u8,
+    /// 彩色保色强度 0-100：越低表图越淡、黑底越干净（0 = 两张都无彩）
+    #[arg(long, default_value_t = 100)]
+    chroma: u8,
     /// 另一张图与基准图比例不同时的适配方式
     #[arg(long, value_enum, default_value = "cover")]
     fit: FitArg,
@@ -136,6 +142,7 @@ fn run_generate(args: GenerateArgs) -> Result<()> {
         mode: match args.mode {
             ModeArg::Gray => Mode::Gray,
             ModeArg::ColorSurface => Mode::ColorSurface,
+            ModeArg::ColorBalance => Mode::ColorBalance,
             ModeArg::ColorHidden => Mode::ColorHidden,
         },
         threshold: args.threshold,
@@ -150,6 +157,7 @@ fn run_generate(args: GenerateArgs) -> Result<()> {
         max_side: args.max_side,
         auto_contrast: !args.no_auto_contrast,
         dither: !args.no_dither,
+        chroma_keep: args.chroma.min(100) as f32 / 100.0,
     };
 
     let generated = phantom::generate(&surface, &hidden, &opts)?;

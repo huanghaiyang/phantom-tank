@@ -124,6 +124,7 @@ struct ParamSnap {
     size_base: SizeBase,
     auto_contrast: bool,
     dither: bool,
+    chroma_keep: u8,
 }
 
 /// 已保存文件的信息（用于在界面上展示）。
@@ -140,6 +141,8 @@ pub struct App {
     // 参数
     mode: Mode,
     threshold: u8,
+    /// 彩色保色强度（0..=100，%）：越低表图越淡、黑底越干净
+    chroma_keep: u8,
     fit: Fit,
     size_base: SizeBase,
     max_side: u32,
@@ -176,6 +179,7 @@ impl App {
             hidden: None,
             mode: Mode::ColorSurface,
             threshold: 128,
+            chroma_keep: 100,
             fit: Fit::Cover,
             size_base: SizeBase::Surface,
             max_side: 0,
@@ -190,6 +194,7 @@ impl App {
                 size_base: SizeBase::Surface,
                 auto_contrast: true,
                 dither: true,
+                chroma_keep: 100,
             },
             dirty: false,
             error: None,
@@ -226,6 +231,7 @@ impl App {
             size_base: self.size_base,
             auto_contrast: self.auto_contrast,
             dither: self.dither,
+            chroma_keep: self.chroma_keep,
         }
     }
 
@@ -238,6 +244,7 @@ impl App {
             max_side,
             auto_contrast: self.auto_contrast,
             dither: self.dither,
+            chroma_keep: self.chroma_keep as f32 / 100.0,
         }
     }
 
@@ -599,11 +606,19 @@ impl App {
                         self.show_output_section(ui, &ctx);
                     });
 
-                egui::ScrollArea::vertical()
+                let mut scroll = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(
                         egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                    )
+                    );
+                // 自检（仅开发用）：PHANTOM_TANK_SCROLL_Y=<像素> 把参数区滚到指定位置再截图
+                if let Some(y) = std::env::var("PHANTOM_TANK_SCROLL_Y")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                {
+                    scroll = scroll.vertical_scroll_offset(y);
+                }
+                scroll
                     .show(ui, |ui| {
                         // ── 1 · 选择图片 ─────────────────────────────
                         section_title(ui, "1", "选择图片");
@@ -656,6 +671,7 @@ impl App {
                             &[
                                 (Mode::Gray, "灰度经典"),
                                 (Mode::ColorSurface, "彩色·表图"),
+                                (Mode::ColorBalance, "彩色·均衡"),
                                 (Mode::ColorHidden, "彩色·里图"),
                             ],
                         );
@@ -664,12 +680,52 @@ impl App {
                             match self.mode {
                                 Mode::Gray => "两张图都按灰度精确还原，最经典的幻影坦克效果。",
                                 Mode::ColorSurface => {
-                                    "白底表图保留原色（整体提亮、色相不变）；黑底里图 = 里图的明暗 + 表图的色相。"
+                                    "白底表图保留原色；黑底里图 = 里图的明暗 + 表图的色相（暗处只剩纯色度影子）。"
+                                }
+                                Mode::ColorBalance => {
+                                    "两张都是彩图时用：里图越亮分走的色度越多（最多一半），两张各保一部分本色。"
                                 }
                                 Mode::ColorHidden => {
                                     "黑底里图保留原色；白底表图保留明暗结构、色度随里图。"
                                 }
                             },
+                        );
+                        if matches!(self.mode, Mode::ColorSurface | Mode::ColorBalance) {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(theme::text(
+                                    "保色强度（表图鲜艳 → 黑底干净）",
+                                    12.5,
+                                    theme::text_sub(),
+                                ));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(theme::bold(
+                                            format!("{}%", self.chroma_keep),
+                                            13.0,
+                                            theme::primary_text(),
+                                        ));
+                                    },
+                                );
+                            });
+                            ui.spacing_mut().slider_width = (ui.available_width() - 2.0).max(140.0);
+                            ui.add(
+                                egui::Slider::new(&mut self.chroma_keep, 0..=100)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            )
+                            .on_hover_text(
+                                "白底和黑底的色度是同一份：调低 → 黑底色度影子同步变淡、表图变淡；\
+                                 100% = 表图最鲜艳；0% = 两张都无彩（黑底最干净）。",
+                            );
+                        } else {
+                            ui.add_space(8.0);
+                        }
+                        hint(
+                            ui,
+                            "单张透明 PNG 的 α 只有一个：白底 W 与黑底 H 的差恒为同一灰度 (W−H = 255(1−α))，\
+                             所以两张图的色度必然相同——表图越彩，黑底同处越带它的色相；这是数学上限。",
                         );
                         ui.add_space(8.0);
 
