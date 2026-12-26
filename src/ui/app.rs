@@ -126,7 +126,7 @@ impl App {
         let mut app = Self {
             surface: None,
             hidden: None,
-            mode: Mode::Gray,
+            mode: Mode::ColorSurface,
             threshold: 128,
             fit: Fit::Cover,
             size_base: SizeBase::Surface,
@@ -136,7 +136,7 @@ impl App {
             export_previews: false,
             preview: None,
             last_snap: ParamSnap {
-                mode: Mode::Gray,
+                mode: Mode::ColorSurface,
                 threshold: 128,
                 fit: Fit::Cover,
                 size_base: SizeBase::Surface,
@@ -556,16 +556,20 @@ impl App {
                             ui,
                             &mut self.mode,
                             &[
-                                (Mode::Gray, "灰度（经典）"),
-                                (Mode::Color, "彩色（里图真彩）"),
+                                (Mode::Gray, "灰度经典"),
+                                (Mode::ColorSurface, "彩色·表图"),
+                                (Mode::ColorHidden, "彩色·里图"),
                             ],
                         );
                         hint(
                             ui,
                             match self.mode {
                                 Mode::Gray => "两张图都按灰度精确还原，最经典的幻影坦克效果。",
-                                Mode::Color => {
-                                    "黑底里图保留原色；白底表图保留明暗结构、色度随里图（单通道透明度的数学限制）。"
+                                Mode::ColorSurface => {
+                                    "白底表图保留原色（整体提亮、色相不变）；黑底里图 = 里图的明暗 + 表图的色相。"
+                                }
+                                Mode::ColorHidden => {
+                                    "黑底里图保留原色；白底表图保留明暗结构、色度随里图。"
                                 }
                             },
                         );

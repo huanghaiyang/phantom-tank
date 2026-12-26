@@ -21,11 +21,25 @@
 //!
 //! 于是 `W >= T >= H` 必然成立。灰度模式下逐像素解方程即可完全还原两张图。
 //!
-//! 彩色模式下 PNG 每个像素只有一个 α，而 `W - H` 必须是「与通道无关的灰度差」，
-//! 所以白底和黑底结果的**色度必然相同**（加一个灰度不会改变通道差）：取
-//! `d = max_channel(W_c - H_c)` 作为灰度差后，黑底可以完全还原里图的颜色，
-//! 白底的表图保留原来的明暗结构，但颜色随里图（里图是灰度图时白底也是灰度）。
-//! 这是单通道透明度的数学约束，不存在「两张图各自保留原色」的精确解。
+//! # 彩色模式
+//!
+//! PNG 每个像素只有一个 α，而 `W - H` 必须是「与通道无关的灰度差」：白底和黑底结果的
+//! **色度必然相同**（加一个灰度不会改变通道差），不可能让两张图各自保留原色。
+//! 两种彩色模式都把「共享色度 + 两个亮度」作为统一的构造：
+//!
+//! `W_c = Y_W + k * ch_c`，`H_c = Y_H + k * ch_c`，其中 `ch` 是色度向量。
+//!
+//! - **表图真彩（`ColorSurface`，默认推荐）**：色度取自表图 `ch = S - Y_S`，白底结果
+//!   `W = Y_W + k * ch` 保留表图的色相与（受亮度余量约束的）饱和度，整体亮度抬到 `[T, 255]`；
+//!   黑底结果取里图的明暗 `Y_H = F + v * (Y_W - F)`（`v = max(H_c)`，`F = T / 2` 是黑底
+//!   亮度下限，给色度留出空间）。`k` 取同时满足 `W_c ≤ 255` 与 `H_c ≥ 0` 的最大值：
+//!   `k = min(1, (255 - Y_W) / (max_c S_c - Y_S), F / (Y_S - min_c S_c))`。
+//!   于是白底表图保色（偏亮、色相不变），黑底里图 = 里图的明暗 + 表图的色相。
+//! - **里图真彩（`ColorHidden`）**：黑底精确还原里图颜色；白底表图保留明暗结构，色度随里图。
+//!   取 `d = max_c(W_c - H_c)` 作为灰度差，并保证 `C ≤ 255`。
+//!
+//! 这是单通道透明度的数学约束，不存在「两张图各自保留原色」的精确解；想要两张都精确
+//! 还原请用灰度模式。
 
 use anyhow::{Result, bail};
 use image::imageops::FilterType;
@@ -37,15 +51,19 @@ use rayon::prelude::*;
 pub enum Mode {
     /// 灰度模式：两张图都能精确还原，最经典的幻影坦克效果。
     Gray,
+    /// 彩色（表图真彩，默认推荐）：白底表图保留原色（整体提亮、色相不变、饱和度受里图亮度余量约束）；
+    /// 黑底里图 = 里图的明暗 + 表图的色相。
+    ColorSurface,
     /// 彩色（里图真彩）：黑底精确还原里图颜色；白底表图保留明暗结构，色度随里图。
-    Color,
+    ColorHidden,
 }
 
 impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Mode::Gray => "灰度（经典）",
-            Mode::Color => "彩色（里图真彩）",
+            Mode::ColorSurface => "彩色（表图真彩）",
+            Mode::ColorHidden => "彩色（里图真彩）",
         }
     }
 }
@@ -103,7 +121,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            mode: Mode::Gray,
+            mode: Mode::ColorSurface,
             threshold: 128,
             fit: Fit::Cover,
             size_base: SizeBase::Surface,
@@ -334,7 +352,53 @@ pub fn generate(surface: &RgbImage, hidden: &RgbImage, opts: &Options) -> Result
                 }
             });
         }
-        Mode::Color => {
+        Mode::ColorSurface => {
+            // 表图真彩：白底 = 表图（亮度抬到 [T,255]，色相/饱和度尽量保留）；
+            // 黑底 = 里图明暗（0..T 的 v）+ 同一份表图色度。f = T/2 是黑底亮度下限，
+            // 既给表图色度留出空间，又让里图暗部在纯黑背景上仍然够暗。
+            let f = t * 0.5;
+            buf.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+                for x in 0..w {
+                    let idx = (y * w + x) * 3;
+                    let sp = &s_rgb[idx..idx + 3];
+                    let hp = &h_rgb[idx..idx + 3];
+                    let ys = luma(sp[0], sp[1], sp[2]) as f32;
+                    let ch = [sp[0] as f32 - ys, sp[1] as f32 - ys, sp[2] as f32 - ys];
+                    let min_s = sp[0].min(sp[1]).min(sp[2]) as f32;
+                    let max_s = sp[0].max(sp[1]).max(sp[2]) as f32;
+                    let m_neg = ys - min_s; // 最深的通道（负色度幅度）
+                    let m_pos = max_s - ys; // 最亮的通道（正色度幅度）
+
+                    let mut lw = t + (255.0 - t) * ys / 255.0;
+                    let mut v = hp[0].max(hp[1]).max(hp[2]) as f32 / 255.0;
+                    if opts.dither {
+                        let xx = x as u32;
+                        let yy = y as u32;
+                        lw += bayer_noise(xx, yy, 0);
+                        v = ((v * 255.0 + bayer_noise(xx, yy, 1)) / 255.0).clamp(0.0, 1.0);
+                    }
+                    let lw = lw.clamp(f, 255.0);
+                    let yh = f + v * (lw - f);
+
+                    // k：共享色度能保留的最大比例；白底不溢出 255、黑底不为负分别给出上界。
+                    let mut k = 1.0f32;
+                    if m_pos > 1e-4 {
+                        k = k.min((255.0 - lw) / m_pos);
+                    }
+                    if m_neg > 1e-4 {
+                        k = k.min(f / m_neg);
+                    }
+                    let alpha = (255.0 - (lw - yh)).round().clamp(1.0, 255.0) as u8;
+                    let o = &mut row[x * 4..x * 4 + 4];
+                    for c in 0..3 {
+                        let b = (yh + k * ch[c]).clamp(0.0, 255.0);
+                        o[c] = (b * 255.0 / alpha as f32).round().clamp(0.0, 255.0) as u8;
+                    }
+                    o[3] = alpha;
+                }
+            });
+        }
+        Mode::ColorHidden => {
             buf.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
                 for x in 0..w {
                     let idx = (y * w + x) * 3;
@@ -522,6 +586,7 @@ mod tests {
         let s = pattern(97, 71, 0.3);
         let h = pattern(64, 48, 1.7);
         let opts = Options {
+            mode: Mode::Gray,
             auto_contrast: false,
             dither: false,
             ..Options::default()
@@ -559,7 +624,10 @@ mod tests {
     fn gray_mode_with_dither_and_auto_contrast_still_closes() {
         let s = pattern(120, 90, 0.0);
         let h = pattern(120, 90, 2.2);
-        let opts = Options::default(); // auto_contrast + dither 都开
+        let opts = Options {
+            mode: Mode::Gray,
+            ..Options::default() // auto_contrast + dither 都开
+        };
         let g = generate(&s, &h, &opts).unwrap();
         let white = composite_white(&g.image);
         let black = composite_black(&g.image);
@@ -584,7 +652,7 @@ mod tests {
         let s = pattern_color(80, 60, 0.2);
         let h = pattern_color(50, 50, 1.1);
         let opts = Options {
-            mode: Mode::Color,
+            mode: Mode::ColorHidden,
             auto_contrast: false,
             dither: false,
             ..Options::default()
@@ -625,7 +693,7 @@ mod tests {
         let s = pattern_color(64, 64, 0.9);
         let h = pattern(64, 64, 1.4);
         let opts = Options {
-            mode: Mode::Color,
+            mode: Mode::ColorHidden,
             auto_contrast: false,
             dither: false,
             ..Options::default()
@@ -652,6 +720,124 @@ mod tests {
         128.0 * v as f32 / 255.0
     }
 
+    /// 表图真彩：白底严格按「提亮保色相 + 受限彩度」公式还原；黑底亮度随里图明暗变化。
+    #[test]
+    fn color_surface_keeps_surface_hue_and_hidden_shading() {
+        let s = pattern_color(64, 64, 0.6);
+        let mut h = RgbImage::new(64, 64);
+        for (x, _y, px) in h.enumerate_pixels_mut() {
+            let v = if x < 32 { 0u8 } else { 255u8 };
+            *px = Rgb([v, v, v]);
+        }
+        let opts = Options {
+            mode: Mode::ColorSurface,
+            auto_contrast: false,
+            dither: false,
+            ..Options::default()
+        };
+        let g = generate(&s, &h, &opts).unwrap();
+        let white = composite_white(&g.image);
+        let black = composite_black(&g.image);
+        let t = opts.threshold as f32;
+        let f = t * 0.5;
+
+        for y in 0..64 {
+            for x in 0..64 {
+                let sp = s.get_pixel(x, y).0;
+                let wp = white.get_pixel(x, y).0;
+                let bp = black.get_pixel(x, y).0;
+                let ys = luma(sp[0], sp[1], sp[2]) as f32;
+                let min_s = sp[0].min(sp[1]).min(sp[2]) as f32;
+                let max_s = sp[0].max(sp[1]).max(sp[2]) as f32;
+                let lw = t + (255.0 - t) * ys / 255.0;
+                let mut k = 1.0f32;
+                if max_s - ys > 1e-4 {
+                    k = k.min((255.0 - lw) / (max_s - ys));
+                }
+                if ys - min_s > 1e-4 {
+                    k = k.min(f / (ys - min_s));
+                }
+                let yh = if x < 32 { f } else { lw };
+
+                for c in 0..3 {
+                    let want_w = lw + k * (sp[c] as f32 - ys);
+                    let want_b = yh + k * (sp[c] as f32 - ys);
+                    assert!(
+                        (wp[c] as f32 - want_w).abs() <= 2.0,
+                        "white c{c} at ({x},{y}): got {}, want {want_w}",
+                        wp[c]
+                    );
+                    assert!(
+                        (bp[c] as f32 - want_b).abs() <= 2.0,
+                        "black c{c} at ({x},{y}): got {}, want {want_b}",
+                        bp[c]
+                    );
+                }
+                // 表图原本够鲜艳、且彩度没被压到极低时，白底结果不能是纯灰。
+                if max_s - min_s > 24.0 && k > 0.2 {
+                    let spread_w = (wp[0].max(wp[1]).max(wp[2]) - wp[0].min(wp[1]).min(wp[2])) as f32;
+                    assert!(spread_w > 4.0, "white lost all color at ({x},{y})");
+                }
+            }
+        }
+        let mean_luma = |img: &RgbImage, x0: u32| -> f32 {
+            let mut sum = 0.0;
+            let mut n = 0.0;
+            for y in 0..64 {
+                for x in x0..x0 + 32 {
+                    let p = img.get_pixel(x, y).0;
+                    sum += luma(p[0], p[1], p[2]) as f32;
+                    n += 1.0;
+                }
+            }
+            sum / n
+        };
+        assert!(
+            mean_luma(&black, 32) - mean_luma(&black, 0) > 30.0,
+            "hidden (white right / black left) contrast too low on black background"
+        );
+    }
+
+    /// 表图是灰度图时，表图真彩模式退化为纯灰度：白底/黑底都无偏色，黑底亮度落在 [F, T]。
+    #[test]
+    fn color_surface_with_gray_surface_stays_gray() {
+        let s = pattern(48, 48, 0.4);
+        let h = pattern(48, 48, 1.3);
+        let opts = Options {
+            mode: Mode::ColorSurface,
+            auto_contrast: false,
+            dither: false,
+            ..Options::default()
+        };
+        let g = generate(&s, &h, &opts).unwrap();
+        let white = composite_white(&g.image);
+        let black = composite_black(&g.image);
+        let t = opts.threshold as f32;
+        let f = t * 0.5;
+        for y in 0..48 {
+            for x in 0..48 {
+                let wp = white.get_pixel(x, y).0;
+                let bp = black.get_pixel(x, y).0;
+                assert!(wp[0] == wp[1] && wp[1] == wp[2], "white tinted: {wp:?}");
+                assert!(bp[0] == bp[1] && bp[1] == bp[2], "black tinted: {bp:?}");
+                let ys = luma(s.get_pixel(x, y).0[0], s.get_pixel(x, y).0[1], s.get_pixel(x, y).0[2]) as f32;
+                let hh = luma(h.get_pixel(x, y).0[0], h.get_pixel(x, y).0[1], h.get_pixel(x, y).0[2]) as f32;
+                let lw = t + (255.0 - t) * ys / 255.0;
+                let want_w = lw;
+                let want_b = f + (hh / 255.0) * (lw - f);
+                assert!((wp[0] as f32 - want_w).abs() <= 1.5, "white {wp:?}, want {want_w}");
+                assert!((bp[0] as f32 - want_b).abs() <= 1.5, "black {bp:?}, want {want_b}");
+                assert!(bp[0] as f32 >= f - 1.5 && bp[0] as f32 <= 255.0);
+            }
+        }
+    }
+
+    /// 默认参数就是表图真彩模式（用户不改任何选项也能得到彩色表图）。
+    #[test]
+    fn default_options_use_color_surface_mode() {
+        assert_eq!(Options::default().mode, Mode::ColorSurface);
+    }
+
     #[test]
     fn alpha_consistent_and_stats_sane() {
         let s = pattern(64, 64, 0.5);
@@ -661,14 +847,18 @@ mod tests {
         assert_eq!(g.stats.height, 64);
         assert!(g.stats.alpha_min <= g.stats.alpha_max);
         assert!(g.stats.alpha_mean > 0.0 && g.stats.alpha_mean <= 255.0);
-        // 纯黑 / 纯白像素在默认参数下应能被完全还原
+        // 纯黑 / 纯白像素在灰度默认参数下应能被完全还原
         let mut s2 = RgbImage::new(2, 1);
         s2.put_pixel(0, 0, Rgb([255, 255, 255]));
         s2.put_pixel(1, 0, Rgb([0, 0, 0]));
         let mut h2 = RgbImage::new(2, 1);
         h2.put_pixel(0, 0, Rgb([0, 0, 0]));
         h2.put_pixel(1, 0, Rgb([0, 0, 0]));
-        let g2 = generate(&s2, &h2, &Options::default()).unwrap();
+        let gray_opts = Options {
+            mode: Mode::Gray,
+            ..Options::default()
+        };
+        let g2 = generate(&s2, &h2, &gray_opts).unwrap();
         assert_eq!(composite_white(&g2.image).get_pixel(0, 0).0[0], 255);
         assert_eq!(composite_black(&g2.image).get_pixel(0, 0).0[0], 0);
         assert_eq!(g2.image.get_pixel(0, 0).0[3], 0);

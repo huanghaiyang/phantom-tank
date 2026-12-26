@@ -27,10 +27,14 @@ enum Cmd {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ModeArg {
-    /// 灰度（经典）：两张图都能精确还原
+    /// 灰度（经典）：两张图都能精确还原（无彩色）
     Gray,
+    /// 彩色（表图真彩，默认）：白底表图保留原色（整体提亮、色相不变）；黑底里图 = 里图明暗 + 表图色相
+    #[value(alias = "surface", alias = "color")]
+    ColorSurface,
     /// 彩色（里图真彩）：黑底精确还原里图颜色；白底表图保留明暗结构，色度随里图
-    Color,
+    #[value(alias = "hidden")]
+    ColorHidden,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -60,8 +64,8 @@ struct GenerateArgs {
     /// 输出的幻影坦克 PNG 路径
     #[arg(long, short = 'o')]
     out: PathBuf,
-    /// 分离模式
-    #[arg(long, value_enum, default_value = "gray")]
+    /// 分离模式（默认 color-surface：白底表图保色）
+    #[arg(long, value_enum, default_value = "color-surface")]
     mode: ModeArg,
     /// 分离阈值 0-255：越小表图越清晰，越大里图越清晰
     #[arg(long, default_value_t = 128)]
@@ -131,7 +135,8 @@ fn run_generate(args: GenerateArgs) -> Result<()> {
     let opts = Options {
         mode: match args.mode {
             ModeArg::Gray => Mode::Gray,
-            ModeArg::Color => Mode::Color,
+            ModeArg::ColorSurface => Mode::ColorSurface,
+            ModeArg::ColorHidden => Mode::ColorHidden,
         },
         threshold: args.threshold,
         fit: match args.fit {
