@@ -21,6 +21,12 @@ const THUMB_MAX_SIDE: u32 = 96;
 /// 支持的图片扩展名。
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 
+/// 大图预览用的高清合成纹理最长边上限（原图更大时按此上限缩小）。
+const HD_MAX_SIDE: u32 = 2048;
+/// 大图预览的缩放范围（相对「适应窗口」的倍数）。
+const ZOOM_MIN: f32 = 0.2;
+const ZOOM_MAX: f32 = 24.0;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Surface,
@@ -71,6 +77,44 @@ struct Preview {
     alpha_mean: f32,
 }
 
+/// 大图预览用的高清合成纹理（首次打开浮层时按需生成）。
+struct HdPreview {
+    white: egui::TextureHandle,
+    black: egui::TextureHandle,
+    checker: egui::TextureHandle,
+    width: u32,
+    height: u32,
+}
+
+/// 打开大图预览浮层时的初始视图。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZoomOpen {
+    /// 左白底 / 右黑底，左右拖动分隔圆钮对比
+    Compare,
+    /// 只看某一种合成
+    Kind(PreviewKind),
+}
+
+/// 大图预览里正在拖动的对象。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZoomDrag {
+    Pan,
+    Split,
+}
+
+/// 大图预览浮层的视图状态。
+struct ZoomView {
+    /// None = 对比模式（白底 | 黑底）；Some(kind) = 单看某一种
+    kind: Option<PreviewKind>,
+    /// 相对「适应窗口」的缩放倍数（1.0 = 适应）
+    zoom: f32,
+    /// 相对画布中心的平移量（屏幕像素）
+    pan: Vec2,
+    /// 对比分隔线位置（0..1，占画布宽度）
+    split: f32,
+    drag: Option<ZoomDrag>,
+}
+
 /// 会触发预览重算的参数快照。
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ParamSnap {
@@ -111,6 +155,10 @@ pub struct App {
     toast: Option<(String, Instant)>,
     last_saved: Option<SavedInfo>,
 
+    // 大图预览浮层
+    zoom: Option<ZoomView>,
+    hd: Option<HdPreview>,
+
     // 自检截图（仅当环境变量 PHANTOM_TANK_SHOT 指向一个 PNG 路径时启用）
     shot_path: Option<PathBuf>,
     shot_frames: u32,
@@ -147,6 +195,8 @@ impl App {
             error: None,
             toast: None,
             last_saved: None,
+            zoom: None,
+            hd: None,
             shot_path: std::env::var_os("PHANTOM_TANK_SHOT").map(PathBuf::from),
             shot_frames: 0,
             shot_requested: false,
@@ -295,6 +345,7 @@ impl App {
     /// 重新计算预览纹理（输入或参数变化时调用）。
     fn rebuild_preview(&mut self, ctx: &Context) {
         self.dirty = false;
+        self.hd = None; // 输入或参数变了，大图预览的高清纹理按需重建
         let (Some(s), Some(h)) = (&self.surface, &self.hidden) else {
             self.preview = None;
             return;
@@ -327,6 +378,53 @@ impl App {
                 self.error = Some(format!("生成预览失败：{err:#}"));
             }
         }
+    }
+
+    /// 按需生成大图预览用的高清合成纹理（最长边 HD_MAX_SIDE）。
+    fn ensure_hd(&mut self, ctx: &Context) {
+        if self.hd.is_some() {
+            return;
+        }
+        let (Some(s), Some(h)) = (&self.surface, &self.hidden) else {
+            return;
+        };
+        let opts = self.options(HD_MAX_SIDE);
+        let Ok(generated) = phantom::generate(&s.full, &h.full, &opts) else {
+            return; // 生成失败时退回 960 预览纹理
+        };
+        let white = phantom::composite_white(&generated.image);
+        let black = phantom::composite_black(&generated.image);
+        let checker = phantom::composite_checker(&generated.image, 24);
+        let make = |name: &str, img: &RgbImage| {
+            let color = egui::ColorImage::from_rgb(
+                [img.width() as usize, img.height() as usize],
+                img.as_raw(),
+            );
+            ctx.load_texture(name, color, egui::TextureOptions::LINEAR)
+        };
+        self.hd = Some(HdPreview {
+            white: make("hd_white", &white),
+            black: make("hd_black", &black),
+            checker: make("hd_checker", &checker),
+            width: generated.stats.width,
+            height: generated.stats.height,
+        });
+    }
+
+    /// 打开大图预览浮层。
+    fn open_zoom(&mut self, ctx: &Context, req: ZoomOpen) {
+        self.ensure_hd(ctx);
+        let (kind, split) = match req {
+            ZoomOpen::Compare => (None, 0.5),
+            ZoomOpen::Kind(k) => (Some(k), 0.5),
+        };
+        self.zoom = Some(ZoomView {
+            kind,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            split,
+            drag: None,
+        });
     }
 
     /// 以原始分辨率生成并弹出保存对话框。
@@ -875,7 +973,8 @@ impl App {
     }
 
     fn show_previews(&mut self, ui: &mut Ui) {
-        egui::CentralPanel::default()
+        let ctx = ui.ctx().clone();
+        let req = egui::CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(theme::bg())
@@ -883,11 +982,20 @@ impl App {
             )
             .show(ui, |ui| match &self.preview {
                 Some(preview) => self.show_preview_cards(ui, preview),
-                None => Self::show_empty_state(ui),
-            });
+                None => {
+                    Self::show_empty_state(ui);
+                    None
+                }
+            })
+            .inner;
+        if let Some(req) = req {
+            self.open_zoom(&ctx, req);
+        }
     }
 
-    fn show_preview_cards(&self, ui: &mut Ui, preview: &Preview) {
+    /// 三张预览卡 + 顶部「放大预览 · 对比」按钮；返回 Some 表示用户请求打开大图预览。
+    fn show_preview_cards(&self, ui: &mut Ui, preview: &Preview) -> Option<ZoomOpen> {
+        let mut req = None;
         ui.horizontal(|ui| {
             ui.label(theme::bold("效果预览", 15.0, theme::fg()));
             ui.label(theme::text(
@@ -899,8 +1007,26 @@ impl App {
                 theme::text_muted(),
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let btn = egui::Button::new(theme::bold(
+                    "放大预览 · 对比",
+                    12.5,
+                    theme::primary_text(),
+                ))
+                .fill(theme::primary_soft())
+                .stroke(Stroke::NONE)
+                .corner_radius(8);
+                if ui
+                    .add(btn)
+                    .on_hover_text(
+                        "点开大图：滚轮缩放、按住拖动平移，左右拖动中间圆钮对比白底与黑底。",
+                    )
+                    .clicked()
+                {
+                    req = Some(ZoomOpen::Compare);
+                }
+                ui.add_space(8.0);
                 ui.label(theme::text(
-                    "换背景（白 / 黑）就是同一张 PNG 的两种样子",
+                    "点击任意预览卡也可放大",
                     12.0,
                     theme::text_muted(),
                 ));
@@ -931,9 +1057,15 @@ impl App {
                     "棋盘格处透明，即 PNG 原样",
                 ),
             ] {
-                self.preview_card(ui, preview, kind, title, caption, card_w, img_area_h);
+                if self.preview_card(ui, preview, kind, title, caption, card_w, img_area_h) {
+                    req = Some(match kind {
+                        PreviewKind::Checker => ZoomOpen::Kind(PreviewKind::Checker),
+                        _ => ZoomOpen::Compare,
+                    });
+                }
             }
         });
+        req
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -946,7 +1078,7 @@ impl App {
         caption: &str,
         card_w: f32,
         img_area_h: f32,
-    ) {
+    ) -> bool {
         let tex = match kind {
             PreviewKind::White => &preview.white,
             PreviewKind::Black => &preview.black,
@@ -959,7 +1091,7 @@ impl App {
             PreviewKind::Checker => theme::surface_alt(),
         };
 
-        Frame::new()
+        let card_resp = Frame::new()
             .fill(theme::surface())
             .stroke(Stroke::new(1.0, theme::border()))
             .corner_radius(14)
@@ -999,6 +1131,9 @@ impl App {
                         }
                     }
                     ui.label(theme::bold(title, 14.0, theme::fg()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(theme::text("点击放大", 11.0, theme::text_muted()));
+                    });
                 });
                 ui.add_space(6.0);
 
@@ -1035,7 +1170,23 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(theme::text(caption, 11.5, theme::text_muted()));
                 });
-            });
+            })
+            .response
+            .interact(Sense::click());
+        let clicked = card_resp.clicked();
+        let card_resp = card_resp
+            .on_hover_cursor(egui::CursorIcon::ZoomIn)
+            .on_hover_text("点击查看大图：滚轮缩放、按住拖动平移，左右拖动中间圆钮对比白底与黑底");
+        // 悬停时描一圈主色边框，提示卡片可点。
+        if card_resp.hovered() {
+            ui.painter().rect_stroke(
+                card_resp.rect,
+                14,
+                Stroke::new(1.5, theme::primary()),
+                StrokeKind::Inside,
+            );
+        }
+        clicked
     }
 
     fn show_empty_state(ui: &mut Ui) {
@@ -1098,6 +1249,349 @@ impl App {
             theme::font(12.0),
             theme::text_muted(),
         );
+    }
+
+    /// 大图预览浮层：滚轮缩放、拖动平移，左右拖动分隔圆钮对比白底 / 黑底。
+    fn show_zoom_overlay(&mut self, ctx: &Context) {
+        let Some(mut view) = self.zoom.take() else {
+            return;
+        };
+        let Some(preview) = self.preview.as_ref() else {
+            return;
+        };
+        // 纹理优先用高清版本；还没生成好就退回 960 预览纹理。
+        let (tex_w, tex_h, tex_white, tex_black, tex_checker) = match &self.hd {
+            Some(hd) => (
+                hd.width,
+                hd.height,
+                hd.white.id(),
+                hd.black.id(),
+                hd.checker.id(),
+            ),
+            None => (
+                preview.width,
+                preview.height,
+                preview.white.id(),
+                preview.black.id(),
+                preview.checker.id(),
+            ),
+        };
+
+        let screen = ctx.content_rect();
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        egui::Area::new(egui::Id::unique("zoom_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                let (screen_rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
+                let panel = screen_rect.shrink2(egui::vec2(24.0, 20.0));
+
+                // 点面板外的遮罩关闭
+                let click_pos = ui.input(|i| {
+                    i.pointer
+                        .primary_clicked()
+                        .then(|| i.pointer.interact_pos())
+                        .flatten()
+                });
+                if let Some(p) = click_pos {
+                    if screen_rect.contains(p) && !panel.contains(p) {
+                        close = true;
+                    }
+                }
+
+                let painter = ui.painter_at(screen_rect);
+                painter.rect_filled(screen_rect, 0, Color32::from_black_alpha(156));
+                painter.rect_filled(
+                    panel.translate(egui::vec2(0.0, 8.0)),
+                    18,
+                    Color32::from_black_alpha(50),
+                );
+                painter.rect_filled(panel, 18, theme::surface());
+                painter.rect_stroke(panel, 18, Stroke::new(1.0, theme::border()), StrokeKind::Inside);
+
+                let pad = 16.0;
+                let toolbar = Rect::from_min_max(
+                    egui::pos2(panel.left() + pad, panel.top() + 9.0),
+                    egui::pos2(panel.right() - pad, panel.top() + 55.0),
+                );
+                let canvas = Rect::from_min_max(
+                    egui::pos2(panel.left() + pad, toolbar.bottom() + 7.0),
+                    egui::pos2(panel.right() - pad, panel.bottom() - pad),
+                );
+                let fit = fit_scale(tex_w, tex_h, canvas);
+
+                // ── 工具栏：视图切换 + 缩放控制 ──
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(toolbar)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(theme::bold("大图预览", 16.0, theme::fg()));
+                        ui.add_space(4.0);
+                        for (val, label) in [
+                            (None, "对比"),
+                            (Some(PreviewKind::White), "白底"),
+                            (Some(PreviewKind::Black), "黑底"),
+                            (Some(PreviewKind::Checker), "透明图层"),
+                        ] {
+                            let selected = view.kind == val;
+                            let (fill, fg, stroke) = if selected {
+                                (
+                                    theme::primary_soft(),
+                                    theme::primary_text(),
+                                    Stroke::new(1.2, theme::primary()),
+                                )
+                            } else {
+                                (
+                                    theme::surface(),
+                                    theme::text_sub(),
+                                    Stroke::new(1.0, theme::border()),
+                                )
+                            };
+                            let text = if selected {
+                                theme::bold(label, 13.0, fg)
+                            } else {
+                                theme::text(label, 13.0, fg)
+                            };
+                            let btn = egui::Button::new(text)
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(9)
+                                .min_size(egui::vec2(56.0, 30.0));
+                            if ui.add(btn).clicked() && !selected {
+                                view.kind = val;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .add(tool_btn("×", 32.0, Some(18.0)))
+                                .on_hover_text("关闭（Esc）")
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                            if ui
+                                .add(tool_btn("1:1", 46.0, None))
+                                .on_hover_text("按 100% 原始像素显示")
+                                .clicked()
+                            {
+                                view.zoom = (1.0 / fit).clamp(ZOOM_MIN, ZOOM_MAX);
+                                view.pan = Vec2::ZERO;
+                            }
+                            if ui
+                                .add(tool_btn("适应窗口", 72.0, None))
+                                .on_hover_text("整张图完整显示（双击画布同效）")
+                                .clicked()
+                            {
+                                view.zoom = 1.0;
+                                view.pan = Vec2::ZERO;
+                            }
+                            if ui
+                                .add(tool_btn("+", 32.0, None))
+                                .on_hover_text("放大（滚轮上滚）")
+                                .clicked()
+                            {
+                                zoom_at(&mut view, fit, canvas, canvas.center(), 1.25);
+                            }
+                            ui.label(theme::bold(
+                                format!("{:.0}%", fit * view.zoom * 100.0),
+                                13.0,
+                                theme::fg(),
+                            ));
+                            if ui
+                                .add(tool_btn("−", 32.0, None))
+                                .on_hover_text("缩小（滚轮下滚）")
+                                .clicked()
+                            {
+                                zoom_at(&mut view, fit, canvas, canvas.center(), 0.8);
+                            }
+                            ui.label(theme::text("缩放", 12.5, theme::text_sub()));
+                        });
+                    },
+                );
+
+                // ── 画布：底色 + 交互 + 绘制 ──
+                let backdrop = match view.kind {
+                    None => Color32::from_rgb(24, 28, 36),
+                    Some(PreviewKind::White) => Color32::from_rgb(232, 237, 245),
+                    Some(PreviewKind::Black) => theme::ink(),
+                    Some(PreviewKind::Checker) => theme::surface_alt(),
+                };
+                let cp = ui.painter_at(canvas);
+                cp.rect_filled(canvas, 12, backdrop);
+
+                let resp = ui.interact(canvas, ui.scope_id().with("zoom_canvas"), Sense::click_and_drag());
+                let pointer = ui.input(|i| i.pointer.hover_pos());
+                let split_x = canvas.left() + canvas.width() * view.split;
+                let near_handle = pointer.is_some_and(|p| {
+                    view.kind.is_none() && canvas.contains(p) && (p.x - split_x).abs() <= 18.0
+                });
+
+                if resp.drag_started() {
+                    view.drag = Some(if near_handle {
+                        ZoomDrag::Split
+                    } else {
+                        ZoomDrag::Pan
+                    });
+                }
+                if resp.dragged() {
+                    match view.drag {
+                        Some(ZoomDrag::Split) => {
+                            if let Some(p) = pointer {
+                                view.split =
+                                    ((p.x - canvas.left()) / canvas.width()).clamp(0.02, 0.98);
+                            }
+                        }
+                        _ => view.pan += resp.drag_delta(),
+                    }
+                }
+                if resp.drag_stopped() {
+                    view.drag = None;
+                }
+                if resp.double_clicked() {
+                    view.zoom = 1.0;
+                    view.pan = Vec2::ZERO;
+                }
+                // 滚轮以指针为锚点缩放
+                if view.drag.is_none() {
+                    if let Some(p) = pointer.filter(|p| canvas.contains(*p)) {
+                        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                        if scroll.abs() > 0.01 {
+                            zoom_at(&mut view, fit, canvas, p, (scroll * 0.0022).exp());
+                        }
+                        let icon = if near_handle {
+                            egui::CursorIcon::ResizeHorizontal
+                        } else if view.zoom > 1.02 {
+                            egui::CursorIcon::Grab
+                        } else {
+                            egui::CursorIcon::Default
+                        };
+                        ui.ctx().set_cursor_icon(icon);
+                    }
+                } else if view.drag == Some(ZoomDrag::Split) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                } else {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+
+                // 根据最新视图算图像矩形（限制平移，最多把图像边推到画布边）
+                let scale = fit * view.zoom;
+                let img_size = egui::vec2(tex_w as f32 * scale, tex_h as f32 * scale);
+                let lim = ((img_size - canvas.size()) * 0.5).max(Vec2::ZERO);
+                view.pan.x = view.pan.x.clamp(-lim.x, lim.x);
+                view.pan.y = view.pan.y.clamp(-lim.y, lim.y);
+                let img_rect = Rect::from_center_size(canvas.center() + view.pan, img_size);
+                let split_x = canvas.left() + canvas.width() * view.split;
+                let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+                match view.kind {
+                    None => {
+                        // 左半白底、右半黑底，按分隔线裁剪两份合成
+                        let vis = img_rect.intersect(canvas);
+                        if vis.width() > 0.0 && vis.height() > 0.0 {
+                            if split_x > vis.left() {
+                                let clip = Rect::from_min_max(
+                                    vis.min,
+                                    egui::pos2(split_x.min(vis.max.x), vis.max.y),
+                                );
+                                cp.with_clip_rect(clip).image(
+                                    tex_white,
+                                    img_rect,
+                                    uv,
+                                    Color32::WHITE,
+                                );
+                            }
+                            if split_x < vis.right() {
+                                let clip = Rect::from_min_max(
+                                    egui::pos2(split_x.max(vis.min.x), vis.min.y),
+                                    vis.max,
+                                );
+                                cp.with_clip_rect(clip).image(
+                                    tex_black,
+                                    img_rect,
+                                    uv,
+                                    Color32::WHITE,
+                                );
+                            }
+                        }
+                        // 分隔线 + 可拖动的圆钮
+                        cp.rect_filled(
+                            Rect::from_min_max(
+                                egui::pos2(split_x - 1.0, canvas.top()),
+                                egui::pos2(split_x + 1.0, canvas.bottom()),
+                            ),
+                            0,
+                            Color32::from_white_alpha(235),
+                        );
+                        let hc = egui::pos2(split_x, canvas.center().y);
+                        cp.circle_filled(hc + egui::vec2(0.0, 1.5), 19.0, Color32::from_black_alpha(80));
+                        cp.circle_filled(hc, 19.0, Color32::WHITE);
+                        cp.circle_stroke(hc, 19.0, Stroke::new(1.0, theme::border_strong()));
+                        for dir in [-1.0f32, 1.0f32] {
+                            let tip = hc + egui::vec2(dir * 10.0, 0.0);
+                            let base_x = hc.x + dir * 3.0;
+                            cp.add(egui::Shape::convex_polygon(
+                                vec![
+                                    tip,
+                                    egui::pos2(base_x, hc.y - 5.5),
+                                    egui::pos2(base_x, hc.y + 5.5),
+                                ],
+                                theme::ink(),
+                                Stroke::NONE,
+                            ));
+                        }
+                    }
+                    Some(kind) => {
+                        let tex = match kind {
+                            PreviewKind::White => tex_white,
+                            PreviewKind::Black => tex_black,
+                            PreviewKind::Checker => tex_checker,
+                        };
+                        cp.image(tex, img_rect, uv, Color32::WHITE);
+                    }
+                }
+
+                // 角标与操作提示
+                let chip_bg = Color32::from_rgba_unmultiplied(20, 28, 40, 214);
+                let tl = canvas.left_top() + egui::vec2(14.0, 14.0);
+                let tr = canvas.right_top() + egui::vec2(-14.0, 14.0);
+                match view.kind {
+                    None => {
+                        paint_chip(&cp, "白底 · 表图", tl, Align2::LEFT_TOP, chip_bg);
+                        paint_chip(&cp, "黑底 · 里图", tr, Align2::RIGHT_TOP, chip_bg);
+                    }
+                    Some(PreviewKind::White) => {
+                        paint_chip(&cp, "白底预览 · 表图", tl, Align2::LEFT_TOP, chip_bg);
+                    }
+                    Some(PreviewKind::Black) => {
+                        paint_chip(&cp, "黑底预览 · 里图", tl, Align2::LEFT_TOP, chip_bg);
+                    }
+                    Some(PreviewKind::Checker) => {
+                        paint_chip(&cp, "透明图层（棋盘格）", tl, Align2::LEFT_TOP, chip_bg);
+                    }
+                }
+                let tips = match view.kind {
+                    None => "左右拖动中间圆钮对比白底 / 黑底 · 滚轮缩放 · 按住拖动平移 · 双击适应窗口 · Esc 关闭",
+                    Some(_) => "滚轮缩放 · 按住拖动平移 · 双击适应窗口 · Esc 关闭",
+                };
+                paint_chip(
+                    &cp,
+                    tips,
+                    canvas.left_bottom() + egui::vec2(14.0, -14.0),
+                    Align2::LEFT_BOTTOM,
+                    chip_bg,
+                );
+            });
+
+        if close {
+            self.zoom = None;
+        } else {
+            self.zoom = Some(view);
+        }
     }
 
     fn show_drop_overlay(&self, ctx: &Context) {
@@ -1212,9 +1706,36 @@ impl eframe::App for App {
             self.rebuild_preview(&ctx);
         }
 
+        // 自检（仅开发用）：PHANTOM_TANK_ZOOM=compare|white|black|checker[:缩放倍数[:分隔线位置]]
+        if self.zoom.is_none() && self.preview.is_some() {
+            if let Ok(v) = std::env::var("PHANTOM_TANK_ZOOM") {
+                let mut parts = v.trim().split(':');
+                let req = match parts.next().unwrap_or("") {
+                    "compare" => Some(ZoomOpen::Compare),
+                    "white" => Some(ZoomOpen::Kind(PreviewKind::White)),
+                    "black" => Some(ZoomOpen::Kind(PreviewKind::Black)),
+                    "checker" => Some(ZoomOpen::Kind(PreviewKind::Checker)),
+                    _ => None,
+                };
+                if let Some(req) = req {
+                    self.open_zoom(&ctx, req);
+                    if let Some(view) = self.zoom.as_mut() {
+                        if let Some(z) = parts.next().and_then(|s| s.parse::<f32>().ok()) {
+                            view.zoom = z.clamp(ZOOM_MIN, ZOOM_MAX);
+                        }
+                        if let Some(sp) = parts.next().and_then(|s| s.parse::<f32>().ok()) {
+                            view.split = sp.clamp(0.02, 0.98);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+
         self.show_header(ui);
         self.show_controls(ui);
         self.show_previews(ui);
+        self.show_zoom_overlay(&ctx);
         self.show_drop_overlay(&ctx);
         self.show_toast(&ctx);
         self.handle_screenshot(&ctx);
@@ -1359,4 +1880,46 @@ fn open_folder(dir: &Path) {
     {
         let _ = dir;
     }
+}
+
+/// 大图预览「适应窗口」时的屏幕缩放（屏幕像素 / 图像像素）。
+fn fit_scale(w: u32, h: u32, canvas: Rect) -> f32 {
+    let avail = (canvas.size() - egui::vec2(28.0, 28.0)).max(egui::vec2(1.0, 1.0));
+    ((avail.x / w.max(1) as f32).min(avail.y / h.max(1) as f32)).max(0.01)
+}
+
+/// 以屏幕点 anchor 为锚点缩放 factor 倍：锚点下的图像位置保持不动。
+fn zoom_at(view: &mut ZoomView, fit: f32, canvas: Rect, anchor: egui::Pos2, factor: f32) {
+    let old_scale = fit * view.zoom;
+    let center = canvas.center() + view.pan;
+    let rel = (anchor - center) / old_scale.max(1e-6);
+    let new_zoom = (view.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+    let new_scale = fit * new_zoom;
+    view.zoom = new_zoom;
+    view.pan = anchor - canvas.center() - rel * new_scale;
+}
+
+/// 大图预览工具栏按钮。
+fn tool_btn(label: &str, min_w: f32, font_size: Option<f32>) -> egui::Button<'static> {
+    let size = font_size.unwrap_or(13.0);
+    egui::Button::new(theme::text(label.to_string(), size, theme::fg()))
+        .fill(theme::surface())
+        .stroke(Stroke::new(1.0, theme::border_strong()))
+        .corner_radius(8)
+        .min_size(egui::vec2(min_w, 30.0))
+}
+
+/// 在大图预览画布上画一个半透明文字标签。
+fn paint_chip(
+    painter: &egui::Painter,
+    text: &str,
+    pos: egui::Pos2,
+    align: Align2,
+    bg: Color32,
+) {
+    let galley = painter.layout_no_wrap(text.to_string(), theme::bold_font(13.0), Color32::WHITE);
+    let pad = egui::vec2(10.0, 5.0);
+    let rect = align.anchor_size(pos, galley.size() + pad * 2.0);
+    painter.rect_filled(rect, 8, bg);
+    painter.galley(rect.min + pad, galley, Color32::WHITE);
 }
