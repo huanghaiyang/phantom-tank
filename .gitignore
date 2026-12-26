@@ -1,0 +1,11 @@
+# Rust 构建产物
+/target
+*.log
+
+# 演示输出（可由 README 中的 CLI 命令重新生成）
+/assets/demo/demo_phantom_*.png
+/assets/demo/preview/
+
+# 系统 / 编辑器杂项
+.DS_Store
+Thumbs.db

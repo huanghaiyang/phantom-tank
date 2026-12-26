@@ -1,0 +1,722 @@
+//! 幻影坦克核心算法（纯 CPU、多线程）
+//!
+//! # 原理
+//!
+//! PNG 的 alpha 是「非预乘」的。看图软件把带透明的图片叠到背景色 `B` 上时按
+//! `out = C * α + B * (1 - α)` 混合。取 `B = 255`（白底）和 `B = 0`（黑底），
+//! 同一个像素会呈现两种结果：
+//!
+//! - 白底：`W = C * α + 255 * (1 - α)`
+//! - 黑底：`H = C * α`
+//!
+//! 两式相减得 `α = 1 - (W - H) / 255`，代回得 `C = H / α`。
+//! 只要每个像素在每个通道上满足 `0 <= H <= W <= 255`，就能精确解出 `(C, α)`：
+//! 同一张 PNG 在白底上显示「表图」，在黑底上显示「里图」。
+//!
+//! 为了让约束恒成立，生成时先把表图的亮度压进 `[T, 255]`，把里图的亮度压进
+//! `[0, T]`（`T` 为可调的分离阈值，默认 128）：
+//!
+//! - 表图：`W = T + (255 - T) * S / 255`
+//! - 里图：`H = T * H_src / 255`
+//!
+//! 于是 `W >= T >= H` 必然成立。灰度模式下逐像素解方程即可完全还原两张图。
+//!
+//! 彩色模式下 PNG 每个像素只有一个 α，而 `W - H` 必须是「与通道无关的灰度差」，
+//! 所以白底和黑底结果的**色度必然相同**（加一个灰度不会改变通道差）：取
+//! `d = max_channel(W_c - H_c)` 作为灰度差后，黑底可以完全还原里图的颜色，
+//! 白底的表图保留原来的明暗结构，但颜色随里图（里图是灰度图时白底也是灰度）。
+//! 这是单通道透明度的数学约束，不存在「两张图各自保留原色」的精确解。
+
+use anyhow::{Result, bail};
+use image::imageops::FilterType;
+use image::{Rgb, RgbImage, RgbaImage};
+use rayon::prelude::*;
+
+/// 分离模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// 灰度模式：两张图都能精确还原，最经典的幻影坦克效果。
+    Gray,
+    /// 彩色（里图真彩）：黑底精确还原里图颜色；白底表图保留明暗结构，色度随里图。
+    Color,
+}
+
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Gray => "灰度（经典）",
+            Mode::Color => "彩色（里图真彩）",
+        }
+    }
+}
+
+/// 表图 / 里图尺寸不一致时的适配方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// 等比放大并居中裁剪，铺满输出画布（不拉伸变形）。
+    Cover,
+    /// 直接拉伸到输出尺寸。
+    Stretch,
+}
+
+impl Fit {
+    pub fn label(self) -> &'static str {
+        match self {
+            Fit::Cover => "覆盖裁剪（不变形）",
+            Fit::Stretch => "拉伸铺满",
+        }
+    }
+}
+
+/// 输出尺寸以哪张图为准。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeBase {
+    Surface,
+    Hidden,
+}
+
+impl SizeBase {
+    pub fn label(self) -> &'static str {
+        match self {
+            SizeBase::Surface => "表图",
+            SizeBase::Hidden => "里图",
+        }
+    }
+}
+
+/// 生成参数。
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub mode: Mode,
+    /// 分离阈值 T（0..=255）。越小 → 白底表图越清晰；越大 → 黑底里图越清晰。
+    pub threshold: u8,
+    pub fit: Fit,
+    pub size_base: SizeBase,
+    /// 输出最大边长，0 表示保持基准图原始尺寸。
+    pub max_side: u32,
+    /// 生成前自动拉伸两张图的对比度（按亮度 0.5% / 99.5% 分位）。
+    pub auto_contrast: bool,
+    /// 有序抖动（8×8 Bayer），减少渐变色带。
+    pub dither: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Gray,
+            threshold: 128,
+            fit: Fit::Cover,
+            size_base: SizeBase::Surface,
+            max_side: 0,
+            auto_contrast: true,
+            dither: true,
+        }
+    }
+}
+
+/// 生成结果的统计信息。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stats {
+    pub width: u32,
+    pub height: u32,
+    pub alpha_min: u8,
+    pub alpha_max: u8,
+    pub alpha_mean: f32,
+    /// 完全透明（α = 0）的像素数。
+    pub transparent_pixels: u64,
+    /// 完全不透明（α = 255）的像素数。
+    pub opaque_pixels: u64,
+}
+
+/// 生成结果。
+#[derive(Debug, Clone)]
+pub struct Generated {
+    pub image: RgbaImage,
+    pub stats: Stats,
+}
+
+/// 8×8 Bayer 有序抖动矩阵（值 0..63）。
+const BAYER8: [[u8; 8]; 8] = [
+    [0, 32, 8, 40, 2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44, 4, 36, 14, 46, 6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [3, 35, 11, 43, 1, 33, 9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47, 7, 39, 13, 45, 5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21],
+];
+
+/// 按最大边长约束计算输出尺寸（只缩小不放大）。
+pub fn output_dimensions(base_w: u32, base_h: u32, max_side: u32) -> (u32, u32) {
+    if max_side == 0 || base_w.max(base_h) <= max_side {
+        return (base_w.max(1), base_h.max(1));
+    }
+    let scale = max_side as f64 / base_w.max(base_h) as f64;
+    let w = ((base_w as f64 * scale).round() as u32).max(1);
+    let h = ((base_h as f64 * scale).round() as u32).max(1);
+    (w, h)
+}
+
+/// 把图片适配到目标尺寸。
+pub fn fit_image(img: &RgbImage, w: u32, h: u32, fit: Fit) -> RgbImage {
+    if img.width() == w && img.height() == h {
+        return img.clone();
+    }
+    match fit {
+        Fit::Stretch => image::imageops::resize(img, w, h, FilterType::Lanczos3),
+        Fit::Cover => {
+            let img_ratio = img.width() as f64 / img.height() as f64;
+            let target_ratio = w as f64 / h as f64;
+            let (cw, ch) = if img_ratio > target_ratio {
+                // 原图更宽：裁左右
+                let cw = ((img.height() as f64 * target_ratio).round() as u32).clamp(1, img.width());
+                (cw, img.height())
+            } else {
+                // 原图更高：裁上下
+                let ch = ((img.width() as f64 / target_ratio).round() as u32).clamp(1, img.height());
+                (img.width(), ch)
+            };
+            let x = (img.width() - cw) / 2;
+            let y = (img.height() - ch) / 2;
+            let cropped = image::imageops::crop_imm(img, x, y, cw, ch).to_image();
+            image::imageops::resize(&cropped, w, h, FilterType::Lanczos3)
+        }
+    }
+}
+
+/// Rec.601 整数亮度（0..=255）。
+#[inline]
+fn luma(r: u8, g: u8, b: u8) -> u8 {
+    ((77 * r as u32 + 150 * g as u32 + 29 * b as u32 + 128) >> 8) as u8
+}
+
+/// 计算按亮度直方图的自动色阶映射（lo, hi），样本过少或对比度不足时返回 None。
+fn auto_level_range(rgb: &[u8]) -> Option<(f32, f32)> {
+    let pixels = rgb.len() / 3;
+    if pixels < 64 {
+        return None;
+    }
+    let mut hist = [0u64; 256];
+    for px in rgb.chunks_exact(3) {
+        hist[luma(px[0], px[1], px[2]) as usize] += 1;
+    }
+    let low_rank = (pixels as f64 * 0.005) as u64;
+    let high_rank = pixels as u64 - low_rank;
+
+    let mut cum = 0u64;
+    let mut lo = 0usize;
+    for (v, &n) in hist.iter().enumerate() {
+        cum += n;
+        if cum > low_rank {
+            lo = v;
+            break;
+        }
+    }
+    let mut cum = 0u64;
+    let mut hi = 255usize;
+    for (v, &n) in hist.iter().enumerate().rev() {
+        cum += n;
+        if cum > pixels as u64 - high_rank {
+            hi = v;
+            break;
+        }
+    }
+    if hi > lo + 8 {
+        Some((lo as f32, hi as f32))
+    } else {
+        None
+    }
+}
+
+/// 按自动色阶拉伸 RGB 缓冲（原地修改）。
+fn apply_auto_level(rgb: &mut [u8]) {
+    let Some((lo, hi)) = auto_level_range(rgb) else {
+        return;
+    };
+    let inv = 255.0 / (hi - lo);
+    for v in rgb.iter_mut() {
+        let f = ((*v as f32 - lo) * inv).round().clamp(0.0, 255.0);
+        *v = f as u8;
+    }
+}
+
+/// Bayer 有序抖动噪声，范围约 (-0.5, 0.5)。
+#[inline]
+fn bayer_noise(x: u32, y: u32, salt: u32) -> f32 {
+    let v = BAYER8[(y & 7) as usize][((x + salt * 3) & 7) as usize] as f32;
+    (v + 0.5) / 64.0 - 0.5
+}
+
+/// 由白底目标值 w、黑底目标值 h（满足 0 <= h <= w <= 255）解出 (C, α)。
+#[inline]
+fn solve_channel(w: u8, h: u8) -> (u8, u8) {
+    let alpha = 255 - (w - h);
+    if alpha == 0 {
+        // 全透明：白底显示 255（白），黑底显示 0（黑），与 w=255,h=0 完全一致。
+        return (0, 0);
+    }
+    let c = ((h as u32 * 255 + alpha as u32 / 2) / alpha as u32).min(255) as u8;
+    (c, alpha)
+}
+
+/// 生成幻影坦克 RGBA 图。
+///
+/// `surface` 为白底（浅色背景）上看到的表图，`hidden` 为黑底（深色背景）上看到的里图。
+pub fn generate(surface: &RgbImage, hidden: &RgbImage, opts: &Options) -> Result<Generated> {
+    if surface.width() == 0 || surface.height() == 0 || hidden.width() == 0 || hidden.height() == 0 {
+        bail!("输入图片尺寸为空");
+    }
+
+    let base = match opts.size_base {
+        SizeBase::Surface => surface,
+        SizeBase::Hidden => hidden,
+    };
+    let (out_w, out_h) = output_dimensions(base.width(), base.height(), opts.max_side);
+
+    // 基准图直接拉伸到输出尺寸（宽高比至多差 1px 舍入）；另一张按 fit 适配。
+    let (surface_img, hidden_img) = match opts.size_base {
+        SizeBase::Surface => (
+            fit_image(surface, out_w, out_h, Fit::Stretch),
+            fit_image(hidden, out_w, out_h, opts.fit),
+        ),
+        SizeBase::Hidden => (
+            fit_image(surface, out_w, out_h, opts.fit),
+            fit_image(hidden, out_w, out_h, Fit::Stretch),
+        ),
+    };
+
+    let mut s_rgb = surface_img.into_raw();
+    let mut h_rgb = hidden_img.into_raw();
+    if opts.auto_contrast {
+        apply_auto_level(&mut s_rgb);
+        apply_auto_level(&mut h_rgb);
+    }
+
+    let w = out_w as usize;
+    let h = out_h as usize;
+    let t = opts.threshold as f32;
+
+    let mut buf = vec![0u8; w * h * 4];
+
+    match opts.mode {
+        Mode::Gray => {
+            let s_luma: Vec<u8> = s_rgb
+                .chunks_exact(3)
+                .map(|p| luma(p[0], p[1], p[2]))
+                .collect();
+            let h_luma: Vec<u8> = h_rgb
+                .chunks_exact(3)
+                .map(|p| luma(p[0], p[1], p[2]))
+                .collect();
+
+            buf.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+                for x in 0..w {
+                    let idx = y * w + x;
+                    let s = s_luma[idx] as f32;
+                    let hh = h_luma[idx] as f32;
+                    let mut wf = t + (255.0 - t) * s / 255.0;
+                    let mut hf = t * hh / 255.0;
+                    if opts.dither {
+                        let xx = x as u32;
+                        let yy = y as u32;
+                        wf += bayer_noise(xx, yy, 0);
+                        hf += bayer_noise(xx, yy, 1);
+                    }
+                    let wv = wf.round().clamp(t, 255.0) as u8;
+                    let hv = hf.round().clamp(0.0, t) as u8;
+                    let (c, a) = solve_channel(wv, hv);
+                    let o = &mut row[x * 4..x * 4 + 4];
+                    o[0] = c;
+                    o[1] = c;
+                    o[2] = c;
+                    o[3] = a;
+                }
+            });
+        }
+        Mode::Color => {
+            buf.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+                for x in 0..w {
+                    let idx = (y * w + x) * 3;
+                    let sp = &s_rgb[idx..idx + 3];
+                    let hp = &h_rgb[idx..idx + 3];
+                    let mut ws = [0u8; 3];
+                    let mut hs = [0u8; 3];
+                    for c in 0..3 {
+                        let mut wf = t + (255.0 - t) * sp[c] as f32 / 255.0;
+                        let mut hf = t * hp[c] as f32 / 255.0;
+                        if opts.dither {
+                            let xx = x as u32;
+                            let yy = y as u32;
+                            wf += bayer_noise(xx, yy, c as u32);
+                            hf += bayer_noise(xx, yy, c as u32 + 3);
+                        }
+                        ws[c] = wf.round().clamp(t, 255.0) as u8;
+                        hs[c] = hf.round().clamp(0.0, t) as u8;
+                    }
+                    let max_diff = (0..3).map(|c| ws[c] - hs[c]).max().unwrap_or(0);
+                    let max_h = *hs.iter().max().unwrap_or(&0);
+                    // 单通道 α 必须同时满足三个通道：d 取最大通道差，且保证 C <= 255。
+                    let d = max_diff.min(255 - max_h);
+                    let alpha = 255 - d;
+                    let o = &mut row[x * 4..x * 4 + 4];
+                    if alpha == 0 {
+                        o[0] = 0;
+                        o[1] = 0;
+                        o[2] = 0;
+                        o[3] = 0;
+                    } else {
+                        for c in 0..3 {
+                            let cc = ((hs[c] as u32 * 255 + alpha as u32 / 2) / alpha as u32)
+                                .min(255) as u8;
+                            o[c] = cc;
+                        }
+                        o[3] = alpha;
+                    }
+                }
+            });
+        }
+    }
+
+    let image = RgbaImage::from_raw(out_w, out_h, buf)
+        .ok_or_else(|| anyhow::anyhow!("构造输出图失败"))?;
+    let stats = analyze(&image);
+    Ok(Generated { image, stats })
+}
+
+/// 统计 alpha 分布。
+pub fn analyze(img: &RgbaImage) -> Stats {
+    let (w, h) = img.dimensions();
+    let mut alpha_min = 255u8;
+    let mut alpha_max = 0u8;
+    let mut alpha_sum = 0u64;
+    let mut transparent = 0u64;
+    let mut opaque = 0u64;
+    let raw = img.as_raw();
+    for px in raw.chunks_exact(4) {
+        let a = px[3];
+        alpha_min = alpha_min.min(a);
+        alpha_max = alpha_max.max(a);
+        alpha_sum += a as u64;
+        if a == 0 {
+            transparent += 1;
+        } else if a == 255 {
+            opaque += 1;
+        }
+    }
+    let total = (w as u64 * h as u64).max(1);
+    Stats {
+        width: w,
+        height: h,
+        alpha_min,
+        alpha_max,
+        alpha_mean: alpha_sum as f32 / total as f32,
+        transparent_pixels: transparent,
+        opaque_pixels: opaque,
+    }
+}
+
+/// 按与看图软件一致的直线 alpha 混合，把 RGBA 图叠到纯色背景上。
+pub fn composite_on(rgba: &RgbaImage, bg: [u8; 3]) -> RgbImage {
+    let (w, h) = rgba.dimensions();
+    let mut out = RgbImage::new(w, h);
+    let src = rgba.as_raw();
+    let dst = out.as_mut();
+    dst.par_chunks_mut(w as usize * 3)
+        .zip(src.par_chunks(w as usize * 4))
+        .for_each(|(orow, srow)| {
+            for (x, opx) in orow.chunks_exact_mut(3).enumerate() {
+                let spx = &srow[x * 4..x * 4 + 4];
+                let a = spx[3] as u32;
+                let inv = 255 - a;
+                for c in 0..3 {
+                    opx[c] = ((spx[c] as u32 * a + bg[c] as u32 * inv + 127) / 255) as u8;
+                }
+            }
+        });
+    out
+}
+
+/// 白底合成结果（应该是表图）。
+pub fn composite_white(rgba: &RgbaImage) -> RgbImage {
+    composite_on(rgba, [255, 255, 255])
+}
+
+/// 黑底合成结果（应该是里图）。
+pub fn composite_black(rgba: &RgbaImage) -> RgbImage {
+    composite_on(rgba, [0, 0, 0])
+}
+
+/// 棋盘格合成结果（模拟透明图层在常见看图软件里的样子）。
+pub fn composite_checker(rgba: &RgbaImage, cell: u32) -> RgbImage {
+    let (w, h) = rgba.dimensions();
+    let cell = cell.max(1);
+    let mut out = RgbImage::new(w, h);
+    let src = rgba.as_raw();
+    let dst = out.as_mut();
+    dst.par_chunks_mut(w as usize * 3)
+        .zip(src.par_chunks(w as usize * 4))
+        .enumerate()
+        .for_each(|(y, (orow, srow))| {
+            for (x, opx) in orow.chunks_exact_mut(3).enumerate() {
+                let spx = &srow[x * 4..x * 4 + 4];
+                let a = spx[3] as u32;
+                let inv = 255 - a;
+                let light = ((x as u32 / cell) + (y as u32 / cell)) % 2 == 0;
+                let bg: u32 = if light { 246 } else { 204 };
+                for c in 0..3 {
+                    opx[c] = ((spx[c] as u32 * a + bg * inv + 127) / 255) as u8;
+                }
+            }
+        });
+    out
+}
+
+/// 只有灰度调色板时也能用的小工具：把 RGB 图转灰度图（测试 / 辅助用）。
+pub fn to_luma_image(img: &RgbImage) -> RgbImage {
+    let mut out = RgbImage::new(img.width(), img.height());
+    for (dst, src) in out.pixels_mut().zip(img.pixels()) {
+        let l = luma(src.0[0], src.0[1], src.0[2]);
+        *dst = Rgb([l, l, l]);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 生成一张带渐变和条纹的测试图（模拟照片的亮度分布）。
+    fn pattern(w: u32, h: u32, seed: f32) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let fx = x as f32 / w.max(1) as f32;
+            let fy = y as f32 / h.max(1) as f32;
+            let v = 0.5 + 0.35 * ((fx * 6.0 + seed).sin() * (fy * 5.0 + seed * 2.0).cos())
+                + 0.15 * ((fx + fy) * 3.0 + seed).sin();
+            let l = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            *px = Rgb([l, l, l]);
+        }
+        img
+    }
+
+    fn pattern_color(w: u32, h: u32, seed: f32) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let fx = x as f32 / w.max(1) as f32;
+            let fy = y as f32 / h.max(1) as f32;
+            let r = (0.5 + 0.5 * (fx * 5.0 + seed).sin()).clamp(0.0, 1.0);
+            let g = (0.5 + 0.5 * (fy * 4.0 + seed).cos()).clamp(0.0, 1.0);
+            let b = (0.5 + 0.5 * ((fx + fy) * 3.0 + seed).sin()).clamp(0.0, 1.0);
+            *px = Rgb([
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
+            ]);
+        }
+        img
+    }
+
+    #[test]
+    fn gray_mode_exactly_reconstructs_both_images() {
+        let s = pattern(97, 71, 0.3);
+        let h = pattern(64, 48, 1.7);
+        let opts = Options {
+            auto_contrast: false,
+            dither: false,
+            ..Options::default()
+        };
+        let g = generate(&s, &h, &opts).unwrap();
+        let white = composite_white(&g.image);
+        let black = composite_black(&g.image);
+        let t = opts.threshold as f32;
+
+        let s_fit = fit_image(&s, g.image.width(), g.image.height(), Fit::Stretch);
+        let h_fit = fit_image(&h, g.image.width(), g.image.height(), Fit::Cover);
+        for y in 0..g.image.height() {
+            for x in 0..g.image.width() {
+                let sp = s_fit.get_pixel(x, y).0;
+                let hp = h_fit.get_pixel(x, y).0;
+                let s_l = luma(sp[0], sp[1], sp[2]) as f32;
+                let h_l = luma(hp[0], hp[1], hp[2]) as f32;
+                let want_w = t + (255.0 - t) * s_l / 255.0;
+                let want_h = t * h_l / 255.0;
+                let got_w = white.get_pixel(x, y).0[0] as f32;
+                let got_h = black.get_pixel(x, y).0[0] as f32;
+                assert!(
+                    (got_w - want_w).abs() <= 1.5,
+                    "white mismatch at ({x},{y}): got {got_w}, want {want_w}"
+                );
+                assert!(
+                    (got_h - want_h).abs() <= 1.5,
+                    "black mismatch at ({x},{y}): got {got_h}, want {want_h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gray_mode_with_dither_and_auto_contrast_still_closes() {
+        let s = pattern(120, 90, 0.0);
+        let h = pattern(120, 90, 2.2);
+        let opts = Options::default(); // auto_contrast + dither 都开
+        let g = generate(&s, &h, &opts).unwrap();
+        let white = composite_white(&g.image);
+        let black = composite_black(&g.image);
+        let t = opts.threshold as f32;
+
+        let mut s_adj = s.into_raw();
+        let mut h_adj = h.into_raw();
+        apply_auto_level(&mut s_adj);
+        apply_auto_level(&mut h_adj);
+        for (i, (wp, bp)) in white.pixels().zip(black.pixels()).enumerate() {
+            let s_l = luma(s_adj[i * 3], s_adj[i * 3 + 1], s_adj[i * 3 + 2]) as f32;
+            let h_l = luma(h_adj[i * 3], h_adj[i * 3 + 1], h_adj[i * 3 + 2]) as f32;
+            let want_w = t + (255.0 - t) * s_l / 255.0;
+            let want_h = t * h_l / 255.0;
+            assert!((wp.0[0] as f32 - want_w).abs() <= 1.5);
+            assert!((bp.0[0] as f32 - want_h).abs() <= 1.5);
+        }
+    }
+
+    #[test]
+    fn color_mode_hidden_exact_and_white_equals_black_plus_alpha_gap() {
+        let s = pattern_color(80, 60, 0.2);
+        let h = pattern_color(50, 50, 1.1);
+        let opts = Options {
+            mode: Mode::Color,
+            auto_contrast: false,
+            dither: false,
+            ..Options::default()
+        };
+        let g = generate(&s, &h, &opts).unwrap();
+        let white = composite_white(&g.image);
+        let black = composite_black(&g.image);
+
+        let h_fit = fit_image(&h, g.image.width(), g.image.height(), Fit::Cover);
+        for y in 0..g.image.height() {
+            for x in 0..g.image.width() {
+                let hp = h_fit.get_pixel(x, y).0;
+                let wp = white.get_pixel(x, y).0;
+                let bp = black.get_pixel(x, y).0;
+                // 灰度差 d = 255 - α，白底结果恒等于「黑底结果 + d」
+                let d = (255 - g.image.get_pixel(x, y).0[3]) as f32;
+                for c in 0..3 {
+                    let want_h = t_mul(hp[c]);
+                    assert!(
+                        (bp[c] as f32 - want_h).abs() <= 1.5,
+                        "black channel mismatch: got {}, want {want_h}",
+                        bp[c]
+                    );
+                    assert!(
+                        (wp[c] as f32 - (want_h + d)).abs() <= 2.0,
+                        "white should equal black + gap: got {}, want {}",
+                        wp[c],
+                        want_h + d
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn color_mode_grayscale_hidden_keeps_surface_brightness() {
+        // 里图是灰度图时，彩色模式总能精确适配：白底表图不会比目标更暗
+        let s = pattern_color(64, 64, 0.9);
+        let h = pattern(64, 64, 1.4);
+        let opts = Options {
+            mode: Mode::Color,
+            auto_contrast: false,
+            dither: false,
+            ..Options::default()
+        };
+        let g = generate(&s, &h, &opts).unwrap();
+        let white = composite_white(&g.image);
+        for y in 0..g.image.height() {
+            for x in 0..g.image.width() {
+                let sp = s.get_pixel(x, y).0;
+                let wp = white.get_pixel(x, y).0;
+                for c in 0..3 {
+                    let want_w = 128.0 + 127.0 * sp[c] as f32 / 255.0;
+                    assert!(
+                        wp[c] as f32 + 1.5 >= want_w,
+                        "white should not be darker than target: {} < {want_w}",
+                        wp[c]
+                    );
+                }
+            }
+        }
+    }
+
+    fn t_mul(v: u8) -> f32 {
+        128.0 * v as f32 / 255.0
+    }
+
+    #[test]
+    fn alpha_consistent_and_stats_sane() {
+        let s = pattern(64, 64, 0.5);
+        let h = pattern(64, 64, 1.5);
+        let g = generate(&s, &h, &Options::default()).unwrap();
+        assert_eq!(g.stats.width, 64);
+        assert_eq!(g.stats.height, 64);
+        assert!(g.stats.alpha_min <= g.stats.alpha_max);
+        assert!(g.stats.alpha_mean > 0.0 && g.stats.alpha_mean <= 255.0);
+        // 纯黑 / 纯白像素在默认参数下应能被完全还原
+        let mut s2 = RgbImage::new(2, 1);
+        s2.put_pixel(0, 0, Rgb([255, 255, 255]));
+        s2.put_pixel(1, 0, Rgb([0, 0, 0]));
+        let mut h2 = RgbImage::new(2, 1);
+        h2.put_pixel(0, 0, Rgb([0, 0, 0]));
+        h2.put_pixel(1, 0, Rgb([0, 0, 0]));
+        let g2 = generate(&s2, &h2, &Options::default()).unwrap();
+        assert_eq!(composite_white(&g2.image).get_pixel(0, 0).0[0], 255);
+        assert_eq!(composite_black(&g2.image).get_pixel(0, 0).0[0], 0);
+        assert_eq!(g2.image.get_pixel(0, 0).0[3], 0);
+    }
+
+    #[test]
+    fn dimensions_follow_base_and_max_side() {
+        let s = pattern(200, 100, 0.0);
+        let h = pattern(100, 200, 1.0);
+        let opts = Options {
+            max_side: 50,
+            auto_contrast: false,
+            dither: false,
+            ..Options::default()
+        };
+        let g = generate(&s, &h, &opts).unwrap();
+        assert_eq!((g.image.width(), g.image.height()), (50, 25));
+
+        let opts_hidden = Options {
+            size_base: SizeBase::Hidden,
+            max_side: 50,
+            ..opts.clone()
+        };
+        let g = generate(&s, &h, &opts_hidden).unwrap();
+        assert_eq!((g.image.width(), g.image.height()), (25, 50));
+    }
+
+    #[test]
+    fn png_roundtrip_preserves_phantom_effect() {
+        let s = pattern(48, 48, 0.1);
+        let h = pattern(48, 48, 2.0);
+        let g = generate(&s, &h, &Options::default()).unwrap();
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-out");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roundtrip.png");
+        g.image.save(&path).unwrap();
+
+        let loaded = image::open(&path).unwrap().to_rgba8();
+        assert_eq!(loaded.dimensions(), g.image.dimensions());
+
+        let white_before = composite_white(&g.image);
+        let white_after = composite_white(&loaded);
+        let black_before = composite_black(&g.image);
+        let black_after = composite_black(&loaded);
+        assert_eq!(white_before.as_raw(), white_after.as_raw());
+        assert_eq!(black_before.as_raw(), black_after.as_raw());
+    }
+}

@@ -1,0 +1,33 @@
+[package]
+name = "phantom-tank"
+version = "0.1.0"
+edition = "2024"
+description = "幻影坦克图片生成器 —— 纯 CPU、Rust 实现的 PNG 双面图生成工具"
+license = "MIT"
+
+[lib]
+name = "phantom_tank"
+path = "src/lib.rs"
+
+[[bin]]
+name = "phantom-tank"
+path = "src/main.rs"
+
+[[bin]]
+name = "phantom-tank-cli"
+path = "src/bin/phantom-tank-cli.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+rayon = "1.12"
+rfd = "0.18.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
