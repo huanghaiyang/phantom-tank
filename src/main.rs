@@ -3,6 +3,7 @@
 mod ui;
 
 use eframe::egui;
+use std::sync::Arc;
 
 fn main() {
     if let Err(err) = run() {
@@ -20,7 +21,8 @@ fn run() -> anyhow::Result<()> {
         .with_title("幻影坦克图片生成器")
         .with_app_id("phantom-tank")
         .with_inner_size([1200.0, 860.0])
-        .with_min_inner_size([1080.0, 740.0]);
+        .with_min_inner_size([1080.0, 740.0])
+        .with_icon(load_icon());
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -39,4 +41,14 @@ fn run() -> anyhow::Result<()> {
     )
     .map_err(|err| anyhow::anyhow!("无法启动图形界面：{err}"))?;
     Ok(())
+}
+
+/// egui 窗口图标（任务栏 / 标题栏 / Alt+Tab）：128×128 原始 RGBA，由 scripts/gen_icon.py 生成。
+fn load_icon() -> Arc<egui::IconData> {
+    const ICON_RGBA: &[u8] = include_bytes!("../assets/icon_128.rgba");
+    Arc::new(egui::IconData {
+        rgba: ICON_RGBA.to_vec(),
+        width: 128,
+        height: 128,
+    })
 }

@@ -125,9 +125,22 @@ cd D:\sgames\phantom-tank
 | `--no-dither` | — | 关闭有序抖动 |
 | `--preview-dir <DIR>` | — | 额外导出白底 / 黑底 / 棋盘格预览图 |
 
+## 应用图标
+
+<img src="assets/icon.png" width="128" alt="应用图标">
+
+图标与程序主题一致——圆角徽章对半切开：左半是明亮的浅色和橘白小猫（白底看到的表图），右半是深藏青和发光小幽灵（黑底看到的里图）。
+
+- `assets/icon_master.png`：1024×1024 RGBA 透明底母版（纳入版本管理）
+- `scripts/gen_icon.py`：由母版生成 `assets/icon.png`（512）、`assets/icon.ico`（16/24/32/48/64/128/256 多尺寸）与 `assets/icon_128.rgba`（egui 窗口图标）
+- `build.rs`：用 `winresource` 把 `icon.ico` 与版本信息写入 Windows 可执行文件资源（资源管理器 / 桌面快捷方式 / 任务栏）
+- `src/main.rs`：`ViewportBuilder::with_icon` 加载 `icon_128.rgba` 作为窗口图标
+
+改了图标母版后重新生成：`python scripts/gen_icon.py`，再 `cargo build --release --offline`。
+
 ## 构建与测试
 
-环境：Rust 1.99（edition 2024），Windows。项目内 `.cargo/config.toml` 已配置 rsproxy 稀疏源，依赖版本已锁定在 `Cargo.lock`。
+环境：Rust 1.99（edition 2024），Windows。项目内 `.cargo/config.toml` 已配置 rsproxy 稀疏源，依赖版本已锁定在 `Cargo.lock`。`build.rs` 依赖 `winresource` 与 Windows SDK 的 `rc.exe` 编译图标资源。
 
 ```powershell
 $env:PATH = "C:\Users\huanh\.cargo\bin;" + $env:PATH
@@ -144,16 +157,21 @@ cargo test  --lib     --offline      # 7 个单元测试：灰度精确还原、
 ```
 D:\sgames\phantom-tank
 ├─ Cargo.toml / Cargo.lock / .cargo\config.toml
+├─ build.rs                  把 assets\icon.ico 与版本信息嵌入 Windows exe 资源
+├─ scripts\gen_icon.py       由图标母版生成 icon.png / icon.ico / icon_128.rgba
 ├─ src
 │  ├─ lib.rs                 导出 io / phantom 模块
 │  ├─ phantom.rs             核心算法：生成、合成预览、α 统计、尺寸适配、单元测试
 │  ├─ io.rs                  图片读取 / PNG 保存
-│  ├─ main.rs                GUI 入口（解析命令行图片参数）
+│  ├─ main.rs                GUI 入口（解析命令行图片参数、加载窗口图标）
 │  ├─ bin\phantom-tank-cli.rs  CLI 入口（generate / preview）
 │  └─ ui
 │     ├─ theme.rs            浅色主题配色、中文字体注册（微软雅黑）、文本样式
 │     └─ app.rs              GUI：左侧三步控制栏 + 右侧三卡实时预览 + 拖放 + 保存
-├─ assets\demo               演示素材、生成结果、预览图、界面截图
+├─ assets
+│  ├─ icon_master.png        1024×1024 图标母版（透明底）
+│  ├─ icon.png / icon.ico / icon_128.rgba  图标产物
+│  └─ demo                  演示素材、界面截图（演示输出与 preview 不入库，可用 CLI 重新生成）
 └─ target\release            已编译的可执行文件
 ```
 
